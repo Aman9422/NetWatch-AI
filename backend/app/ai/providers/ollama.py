@@ -271,6 +271,17 @@ class OllamaProvider(LlmProvider):
             "keep_alive": self._keep_alive,
             "options": generation_options,
         }
+        if options.json_mode:
+            # ``"format": "json"`` makes Ollama constrain sampling to a valid JSON
+            # document (M24). Added only when asked: with ``json_mode`` off this
+            # dictionary is byte-identical to the one M23 shipped, which is what
+            # keeps ``/api/v1/ai/test`` and the M23 provider tests unchanged.
+            #
+            # It constrains the *syntax* of the reply and nothing else. A model can
+            # emit perfectly-formed JSON whose contents are invented, so the analyst
+            # validates the document against its schema and its evidence set
+            # afterwards; this flag removes one failure mode, not all of them.
+            payload["format"] = "json"
 
         body = self._request_json(
             "/api/generate", timeout_seconds=timeout_seconds, payload=payload

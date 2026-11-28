@@ -21,7 +21,7 @@
 
 import { apiGet, apiPost } from './client'
 import { AiPaths } from './endpoints'
-import type { AiModelList, AiStatus, AiTestResult } from '@/types'
+import type { AiAnalysisResult, AiModelList, AiStatus, AiTestResult } from '@/types'
 
 /**
  * How long a test generation may take before the browser gives up.
@@ -71,6 +71,33 @@ export function testAiGeneration(
 ): Promise<AiTestResult> {
   return apiPost<AiTestResult>(AiPaths.test, {
     body: { prompt },
+    timeoutMs: AI_TEST_TIMEOUT_MS,
+    signal,
+  })
+}
+
+/**
+ * `POST /api/v1/ai/alerts/{id}/analyze` — explain one alert (M24).
+ *
+ * The alert id is the whole request: there is no field for evidence, a model or a
+ * prompt, so this call cannot supply its own evidence or override what the server
+ * collected. The server gathers the evidence, bounds it, generates the analysis
+ * and validates every citation before answering, so the payload returned here has
+ * already been checked against the records it names.
+ *
+ * Takes the longer timeout for the same reason `testAiGeneration` does: an
+ * analysis is a structured generation of up to 1024 tokens behind a 60-second
+ * server budget, and the client's 15-second default would abort it mid-flight.
+ *
+ * A `409` means another generation already holds the single slot; a `503` means
+ * local AI is disabled, the runtime is down, or the model is missing. Both are
+ * ordinary conditions the caller renders, not faults to retry blindly.
+ */
+export function analyzeAlert(
+  alertId: number,
+  signal?: AbortSignal,
+): Promise<AiAnalysisResult> {
+  return apiPost<AiAnalysisResult>(AiPaths.analyze(alertId), {
     timeoutMs: AI_TEST_TIMEOUT_MS,
     signal,
   })

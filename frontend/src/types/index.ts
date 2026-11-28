@@ -177,12 +177,16 @@ export type {
  * uses it rather than casting.
  */
 export type {
+  AiAlertAnalysis,
+  AiAnalysisResult,
+  AiEvidenceCompleteness,
   AiModel,
   AiModelList,
   AiState,
   AiStatus,
   AiTestRequest,
   AiTestResult,
+  AiVerifiedObservation,
 } from './ai'
 export { AI_STATES, isAiReady, isAiState } from './ai'
 

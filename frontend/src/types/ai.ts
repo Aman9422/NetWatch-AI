@@ -108,6 +108,81 @@ export interface AiTestResult {
   readonly disclaimer: string
 }
 
+/**
+ * One verified observation from an alert analysis (M24).
+ *
+ * `evidence_reference` is not free text: the backend checked it against the
+ * references it actually supplied before returning this payload, so a citation
+ * displayed here names a record the analysis was genuinely given.
+ */
+export interface AiVerifiedObservation {
+  readonly description: string
+  /** A stable reference such as `alert:42`, `evidence:17` or `rule:port_scan`. */
+  readonly evidence_reference: string
+  readonly source: string
+  readonly observed_at: string | null
+}
+
+/**
+ * What the analysis was and was not shown (M24 section 7I).
+ *
+ * Every field is measured by the server from its own evidence set, never taken
+ * from the model, so this block cannot overstate coverage. The `*_state` fields
+ * use the evidence availability vocabulary; `empty` means the source was read and
+ * held nothing, while `unavailable`, `failed` and `identity_unavailable` mean it
+ * could not be read — and only the first of those supports "no activity exists".
+ */
+export interface AiEvidenceCompleteness {
+  readonly record_total: number
+  readonly record_included: number
+  readonly truncated: boolean
+  readonly correlation_state: string
+  readonly baseline_state: string
+  readonly device_state: string
+  readonly anomaly_state: string
+  readonly risk_state: string
+  /** Sections that could not be read. Never includes an `empty` source. */
+  readonly unavailable_sources: readonly string[]
+}
+
+/**
+ * The analyst's validated reply (M24 section 7).
+ *
+ * `verified_evidence` is separated from `possible_explanations` because the two
+ * are different kinds of claim: the first cites a record, the second is a
+ * hypothesis. There is deliberately **no numeric confidence** — a model's own
+ * certainty is not a measurement.
+ */
+export interface AiAlertAnalysis {
+  readonly executive_summary: string
+  readonly observed_activity: string
+  readonly why_it_was_flagged: string
+  readonly verified_evidence: readonly AiVerifiedObservation[]
+  readonly possible_explanations: readonly string[]
+  readonly unknowns: readonly string[]
+  readonly recommended_investigation: readonly string[]
+  readonly assessment_limitations: string
+  readonly confidence_basis: string
+}
+
+/** Payload of `POST /api/v1/ai/alerts/{id}/analyze` (M24). */
+export interface AiAnalysisResult {
+  readonly alert_id: number
+  readonly status: string
+  readonly generated_at: string
+  readonly model: string
+  readonly analysis: AiAlertAnalysis
+  readonly completeness: AiEvidenceCompleteness
+  /** Sections dropped to fit the prompt budget. Non-empty means a subset was used. */
+  readonly dropped_sections: readonly string[]
+  readonly prompt_chars: number
+  readonly output_tokens: number
+  readonly duration_ms: number
+  /** `stop` for a finished reply, `length` when the output budget cut it off. */
+  readonly done_reason: string
+  readonly disclaimer: string
+}
+
 /** Every state, in the order a page presents them. */
 export const AI_STATES: readonly AiState[] = [
   'disabled',

@@ -217,4 +217,13 @@ export const AiPaths = {
   status: '/ai/status',
   models: '/ai/models',
   test: '/ai/test',
+  /**
+   * `POST /ai/alerts/{id}/analyze` — explain one stored alert (M24).
+   *
+   * The id is the entire request. There is no field for evidence, a model or a
+   * prompt, so a client cannot supply its own evidence or override what the
+   * collector retrieved: the analysis is grounded in the server's records or it
+   * is refused.
+   */
+  analyze: (alertId: number): string => `/ai/alerts/${alertId}/analyze`,
 } as const

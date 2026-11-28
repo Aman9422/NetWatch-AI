@@ -34,6 +34,7 @@ import { formatConfidence, formatTimestamp, formatRelative, UNKNOWN_TEXT } from 
 import type { AlertLifecycleAction, AlertSeverity, AlertStatus } from '@/types'
 import type { ApiError } from '@/services'
 import { AlertLifecycleActions } from './AlertLifecycleActions'
+import { AiAnalystPanel } from './AiAnalystPanel'
 import { EvidenceList } from './EvidenceList'
 
 /** A readable label for a lifecycle state. */
@@ -261,6 +262,10 @@ export function AlertDetailPanel({ alertId, onBack, transition }: AlertDetailPan
           </div>
 
           <EvidenceList alertId={alert.alert_id} />
+
+          {/* M24: placed immediately after the evidence list, because the analysis
+              explains that evidence and is meaningless without it above. */}
+          <AiAnalystPanel alertId={alert.alert_id} />
         </>
       )}
     </div>

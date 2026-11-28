@@ -121,6 +121,19 @@ class GenerationOptions:
     max_output_tokens: int
     temperature: float = 0.2
     stop: tuple[str, ...] = field(default=())
+    #: Ask the runtime to constrain its reply to a single JSON object (M24).
+    #:
+    #: **Default off, and that default is load-bearing**: with it off a provider
+    #: must produce exactly the payload it produced before M24 existed, so
+    #: ``/api/v1/ai/test`` and every M23 test keep their behaviour unchanged. Only
+    #: the analyst service sets it, and only because it parses the reply as a
+    #: document rather than displaying it as prose.
+    #:
+    #: It is a *format* constraint and nothing more. It does not make the model
+    #: truthful, it does not make its references real, and the reply still has to
+    #: pass the analyst's own validation — which is why this flag sits beside
+    #: ``temperature`` rather than being described as a correctness feature.
+    json_mode: bool = False
 
 
 class LlmProvider(ABC):

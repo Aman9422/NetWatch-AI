@@ -125,13 +125,22 @@ def make_service(
     *,
     enabled: bool = True,
     model: str = "llama3.2:3b",
-    max_prompt_chars: int = 4000,
-    max_output_tokens: int = 512,
+    max_prompt_chars: int | None = None,
+    max_output_tokens: int | None = None,
     max_concurrent_requests: int = 1,
     health_timeout_seconds: float = 3.0,
 ) -> Any:
-    """Build an ``AiService`` around a fake provider."""
+    """Build an ``AiService`` around a fake provider.
+
+    The prompt and output budgets default to the *shipped configuration* rather
+    than to literals. They were written as 4000 and 512 when M23 shipped those
+    values, and M24 raised both; a fake carrying its own copy went on rejecting
+    the analyst's own prompt while the application accepted it. Reading the
+    configured values means the fake follows a configuration change instead of
+    contradicting it, and both stay overridable for tests that need a tiny limit.
+    """
     from app.ai.service import AiService
+    from app.config.settings import settings
 
     return AiService(
         provider=provider or FakeProvider(),
@@ -139,8 +148,16 @@ def make_service(
         model=model,
         timeout_seconds=60.0,
         health_timeout_seconds=health_timeout_seconds,
-        max_prompt_chars=max_prompt_chars,
-        max_output_tokens=max_output_tokens,
+        max_prompt_chars=(
+            settings.llm_max_prompt_chars
+            if max_prompt_chars is None
+            else max_prompt_chars
+        ),
+        max_output_tokens=(
+            settings.llm_max_output_tokens
+            if max_output_tokens is None
+            else max_output_tokens
+        ),
         max_concurrent_requests=max_concurrent_requests,
     )
 

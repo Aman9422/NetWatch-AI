@@ -225,6 +225,12 @@ class AnomalyEvaluation(Base):
         ),
         # The classification filter and the newest-first ordering.
         Index("idx_anomaly_evaluations_anomaly", "is_anomaly", "window_start"),
+        # The alert-to-verdict lookup M24's analyst performs. ``alert_id`` is a
+        # plain integer rather than a foreign key - the anomaly record deliberately
+        # outlives the alerting attempt that produced it (M22.11) - so nothing
+        # indexed it until an analyst needed to ask "which evaluation raised this
+        # alert?". Additive only: no existing semantic changes.
+        Index("idx_anomaly_evaluations_alert_id", "alert_id"),
     )
 
 

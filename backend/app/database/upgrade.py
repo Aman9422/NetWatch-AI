@@ -429,3 +429,88 @@ def upgrade_alert_finding_column(engine: Engine) -> bool:
         "%s upgraded with %d M18 column(s)", _ALERTS_TABLE, len(missing)
     )
     return True
+
+
+# ---------------------------------------------------------------------------
+# M24: the anomaly_evaluations.alert_id index
+# ---------------------------------------------------------------------------
+
+#: The table the M24 upgrade operates on.
+_ANOMALY_EVALUATIONS_TABLE = "anomaly_evaluations"
+
+#: The index M24 adds, named to match the model's declaration so a fresh database
+#: and an upgraded one end up with an identical schema.
+_ANOMALY_ALERT_INDEX_NAME = "idx_anomaly_evaluations_alert_id"
+_ANOMALY_ALERT_INDEX = (
+    f"CREATE INDEX {_ANOMALY_ALERT_INDEX_NAME} "
+    f"ON {_ANOMALY_EVALUATIONS_TABLE} (alert_id)"
+)
+
+
+def _existing_anomaly_indexes(connection: Connection) -> set[str] | None:
+    """Return the index names ``anomaly_evaluations`` carries, or ``None``.
+
+    ``None`` means the table does not exist, which is a legitimate state for a
+    database created before M22 - the convention every other probe in this module
+    follows.
+    """
+    row = connection.execute(
+        text(
+            "SELECT name FROM sqlite_master "
+            "WHERE type = 'table' AND name = :name"
+        ),
+        {"name": _ANOMALY_EVALUATIONS_TABLE},
+    ).fetchone()
+    if row is None:
+        return None
+    rows = connection.execute(
+        text(
+            "SELECT name FROM sqlite_master "
+            "WHERE type = 'index' AND tbl_name = :name"
+        ),
+        {"name": _ANOMALY_EVALUATIONS_TABLE},
+    ).fetchall()
+    return {str(entry[0]) for entry in rows}
+
+
+def upgrade_anomaly_alert_index(engine: Engine) -> bool:
+    """Add the ``anomaly_evaluations.alert_id`` index to an existing table (M24).
+
+    M22 stores the alert an anomalous window produced in ``alert_id``, but that
+    column is a plain integer - deliberately, so the anomaly record survives a
+    failed alerting attempt - and nothing indexed it. M24's analyst asks "which ML
+    evaluation raised this alert?" on every analysis, so the index is what keeps
+    that a bounded lookup rather than a scan of the whole evaluation history.
+
+    The upgrade is **purely additive**: no column, constraint, foreign key or row
+    changes, and no existing index is touched. ``CREATE INDEX`` is therefore safe
+    against a populated table, and a database created after M24 already has the
+    index from the model through ``create_all``, so this is a no-op there.
+
+    Args:
+        engine: The engine whose database should be upgraded.
+
+    Returns:
+        ``True`` when the index was created, ``False`` when it already existed or
+        the table does not exist.
+
+    Raises:
+        Exception: Whatever SQLite raised. A failed ``CREATE INDEX`` leaves the
+            table exactly as it was, so the next startup retries it and no
+            existing row becomes unreadable at any point.
+    """
+    with engine.connect() as connection:
+        existing = _existing_anomaly_indexes(connection)
+        if existing is None:
+            logger.debug("No %s table to upgrade", _ANOMALY_EVALUATIONS_TABLE)
+            return False
+        if _ANOMALY_ALERT_INDEX_NAME in existing:
+            logger.debug(
+                "%s already carries the M24 alert index", _ANOMALY_EVALUATIONS_TABLE
+            )
+            return False
+        logger.info("Adding %s.alert_id index for M24", _ANOMALY_EVALUATIONS_TABLE)
+        connection.execute(text(_ANOMALY_ALERT_INDEX))
+        connection.commit()
+    logger.info("%s upgraded with the M24 alert index", _ANOMALY_EVALUATIONS_TABLE)
+    return True

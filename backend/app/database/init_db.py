@@ -33,6 +33,7 @@ from app.database.session import engine
 from app.database.upgrade import (
     upgrade_alert_finding_column,
     upgrade_alert_status_constraint,
+    upgrade_anomaly_alert_index,
     upgrade_report_metadata_columns,
 )
 
@@ -80,3 +81,5 @@ def _apply_schema_upgrades() -> None:
         logger.info("Applied the M17 report metadata column upgrade.")
     if upgrade_alert_finding_column(engine):
         logger.info("Applied the M18 alert finding column upgrade.")
+    if upgrade_anomaly_alert_index(engine):
+        logger.info("Applied the M24 anomaly alert index upgrade.")

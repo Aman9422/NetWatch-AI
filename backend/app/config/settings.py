@@ -29,6 +29,23 @@ MAX_LLM_PROMPT_CHARS = 8000
 #: what makes the documented 60-second budget sufficient rather than arbitrary.
 MAX_LLM_OUTPUT_TOKENS = 2048
 
+#: Character budget for the trusted instruction block of an analyst prompt (M24).
+#:
+#: Split deliberately rather than left as one total: the instructions are the part
+#: that must not be crowded out by a verbose alert, and the evidence is the part
+#: that must be truncated when the two compete. Naming both makes the priority a
+#: constant rather than an accident of assembly order.
+ANALYST_SYSTEM_PROMPT_MAX_CHARS = 2500
+
+#: Character budget for the untrusted evidence payload of an analyst prompt (M24).
+#:
+#: Everything the collector serialises for the model, including the JSON envelope
+#: and its metadata. Together with :data:`ANALYST_SYSTEM_PROMPT_MAX_CHARS` this
+#: leaves roughly 500 characters of an 8000-character prompt for separators and
+#: framing, which is what keeps the total inside ``llm_max_prompt_chars`` by
+#: construction rather than by hoping the evidence happens to be small.
+ANALYST_EVIDENCE_MAX_CHARS = 5000
+
 
 class Settings(BaseSettings):
     """Application settings loaded from environment variables.
@@ -480,11 +497,27 @@ class Settings(BaseSettings):
     # Hardest ceiling on a prompt, in characters. Bounded by
     # :data:`MAX_LLM_PROMPT_CHARS` at startup, so an operator can lower it but
     # cannot raise it past the documented maximum (M23.7).
-    llm_max_prompt_chars: int = 4000
+    #
+    # Raised from 4000 in M24 to sit *at* the ceiling rather than half of it. The
+    # analyst prompt has three parts that each need room — the trusted
+    # instructions, the untrusted evidence payload and the framing between them —
+    # and an 8000-character total is what makes a 2500-character instruction block
+    # and a 5000-character evidence block fit together. A prompt that overflows is
+    # still refused by :meth:`app.ai.service.AiService.generate`, so this is a
+    # budget rather than a licence to send anything.
+    llm_max_prompt_chars: int = 8000
     # Hardest ceiling on the reply, in tokens. Bounded by
     # :data:`MAX_LLM_OUTPUT_TOKENS` for the same reason: this is what stops one
     # request occupying the model for minutes.
-    llm_max_output_tokens: int = 512
+    #
+    # Raised from 512 in M24, and the raise is what makes the analyst's structured
+    # response feasible at all. That response carries nine sections including a
+    # list of verified observations, each with a description, a source, a reference
+    # and a timestamp. At 512 tokens it is cut off mid-JSON, ``done_reason``
+    # reports ``length``, every response fails schema validation, and the feature
+    # is *configured* to fail rather than merely prone to. 1024 stays well inside
+    # the 4096-token context alongside the prompt, and inside the 2048 ceiling.
+    llm_max_output_tokens: int = 1024
     # The context window requested from the runtime. Pinned rather than inherited:
     # the reference model advertises a 131,072-token context, and a runtime left to
     # its own default would size the KV cache from that — which is how a 2 GB model

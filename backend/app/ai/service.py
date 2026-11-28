@@ -22,6 +22,13 @@ code in this package can execute on the packet-capture thread (M23.6).
 forever would turn "the model is busy" into "the page hangs". The acquire timeout
 is short and a failure is an explicit ``LlmBusyError``, which the API renders as
 ``409`` — the same shape M22 uses for a training pass already running.
+
+**M24's only addition is one keyword argument.** :meth:`AiService.generate` now
+accepts ``json_mode``, which it forwards into :class:`GenerationOptions`. Nothing
+else about generation changed, and that is deliberate: the analyst is a second
+caller of this method rather than a second generation path, so it inherits the
+disabled check, the prompt bound, the single slot and the timeout by construction
+instead of by being written carefully.
 """
 
 from __future__ import annotations
@@ -265,12 +272,26 @@ class AiService:
 
     # -- generation --------------------------------------------------------
 
-    def generate(self, prompt: str) -> ProviderGeneration:
+    def generate(
+        self, prompt: str, *, json_mode: bool = False
+    ) -> ProviderGeneration:
         """Generate a reply to ``prompt`` with the configured model (M23.9).
 
         The order of checks is deliberate: everything decidable without touching
         the network is decided first, so a disabled feature, an oversized prompt or
         an exhausted slot never costs a timeout.
+
+        Args:
+            prompt: The text to complete. A blank or oversized prompt is refused
+                here, before any network call.
+            json_mode: Ask the runtime to constrain its reply to a single JSON
+                object (M24). **Default off**, so every M23 call site keeps its
+                behaviour exactly. This is the only generation knob M24 adds, and
+                it is a keyword argument on *this* method rather than a provider
+                path of its own: routing the analyst through here is what makes
+                the disabled check, the prompt bound, the single-generation
+                semaphore and the generation budget apply to an analysis request
+                for the same structural reason they apply to a test request.
 
         Raises:
             LlmDisabledError: If the feature is switched off.
@@ -300,7 +321,9 @@ class AiService:
             raise LlmBusyError()
         try:
             options = GenerationOptions(
-                prompt=text, max_output_tokens=self._max_output_tokens
+                prompt=text,
+                max_output_tokens=self._max_output_tokens,
+                json_mode=bool(json_mode),
             )
             generation = self._provider.generate(
                 options, timeout_seconds=self._timeout_seconds

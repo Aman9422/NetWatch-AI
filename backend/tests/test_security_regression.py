@@ -81,6 +81,7 @@ from app.ai.schemas import AiTestRequest
 from app.analytics.service import AnalyticsService
 from app.api.v1.ai import get_service as get_ai_service
 from app.api.v1.deps import get_analytics_service, get_report_service
+from app.config.settings import settings
 from app.database.session import get_db
 from app.reports.content import Metric, ReportContent, ReportSection, ReportTable
 from app.reports.csv_renderer import (
@@ -781,13 +782,24 @@ def test_the_generation_options_carry_no_model_or_host() -> None:
     :class:`GenerationOptions` is assembled by the service from configuration. A
     ``model`` or ``base_url`` field here would let a value from a request ride
     into a generation, so the field set is the proof that it cannot.
+
+    The set is pinned exactly, and ``json_mode`` is in it from M24. It is a *format*
+    request -- it asks the runtime for JSON and says nothing about which model ran
+    or where -- so it does not weaken the property this test exists for. Adding a
+    field still fails here, which is the point: the exact set is the proof, and a
+    wildcard would stop proving anything.
     """
-    assert set(GenerationOptions.__dataclass_fields__) == {
+    fields = set(GenerationOptions.__dataclass_fields__)
+
+    assert fields == {
         "prompt",
         "max_output_tokens",
         "temperature",
         "stop",
+        "json_mode",
     }
+    # Restated as a negative so the intent survives a future edit to the set above.
+    assert not fields & {"model", "base_url", "host", "url", "endpoint"}
 
 
 def test_a_body_cannot_redirect_the_runtime(
@@ -866,19 +878,29 @@ def test_no_ai_response_carries_a_path_or_a_secret() -> None:
         assert not leaks_internals(response.text)
 
 
-def test_an_oversized_prompt_is_refused_and_never_sent(
-    ai_ready: tuple[TestClient, FakeProvider],
-) -> None:
+def test_an_oversized_prompt_is_refused_and_never_sent() -> None:
     """A prompt over the configured limit is a 400, and no generation runs.
 
     Refused rather than truncated: a silently shortened prompt would send
     something the operator did not write and report a reply to a question nobody
     asked. The provider must not be called at all, which is what makes the bound
     real rather than nominal (M23.7).
-    """
-    client, provider = ai_ready
 
-    response = client.post(AI_TEST_URL, json={"prompt": "A" * 4_001})
+    **A lowered configured limit is used deliberately.** ``AiTestRequest`` carries
+    a second, generous fence at ``MAX_LLM_PROMPT_CHARS`` so a barely-malformed
+    body is refused as validation rather than as a configuration matter. M24
+    raised ``llm_max_prompt_chars`` from 4000 to 8000 — the ceiling — so with the
+    shipped default those two fences coincide, an 8001-character prompt is a 422
+    from the schema, and this test would be asserting the schema rather than the
+    service. Configuring the service lower than the fence is what keeps the
+    subject of the test the service's own check.
+    """
+    provider = FakeProvider()
+    service = make_service(provider, max_prompt_chars=64)
+    over_the_limit = "A" * 65
+
+    with ai_client(service) as client:
+        response = client.post(AI_TEST_URL, json={"prompt": over_the_limit})
 
     assert response.status_code == 400, response.text
     body = response.json()
