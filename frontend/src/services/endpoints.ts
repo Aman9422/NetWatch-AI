@@ -226,4 +226,14 @@ export const AiPaths = {
    * is refused.
    */
   analyze: (alertId: number): string => `/ai/alerts/${alertId}/analyze`,
+  /**
+   * `POST /ai/alerts/{id}/analyze-sequence` — explain the bounded sequence of
+   * persisted records around one alert (M25).
+   *
+   * The id is the entire request, exactly as for `analyze`. There is no field for
+   * an event list, a device key or a query, so a browser can neither supply its
+   * own sequence nor widen the window it is retrieved over.
+   */
+  analyzeSequence: (alertId: number): string =>
+    `/ai/alerts/${alertId}/analyze-sequence`,
 } as const

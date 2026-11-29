@@ -105,6 +105,9 @@ export type { AiTestResource } from './useAiTest'
 export { useAlertAnalysis } from './useAlertAnalysis'
 export type { AlertAnalysisResource } from './useAlertAnalysis'
 
+export { useSequenceAnalysis } from './useSequenceAnalysis'
+export type { SequenceAnalysisResource } from './useSequenceAnalysis'
+
 // ── Detection, alerts, incidents, evidence ───────────────────────────────────
 
 export { useDetections } from './useDetections'

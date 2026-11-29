@@ -510,20 +510,39 @@ class Settings(BaseSettings):
     # :data:`MAX_LLM_OUTPUT_TOKENS` for the same reason: this is what stops one
     # request occupying the model for minutes.
     #
-    # Raised from 512 in M24, and the raise is what makes the analyst's structured
-    # response feasible at all. That response carries nine sections including a
-    # list of verified observations, each with a description, a source, a reference
-    # and a timestamp. At 512 tokens it is cut off mid-JSON, ``done_reason``
-    # reports ``length``, every response fails schema validation, and the feature
-    # is *configured* to fail rather than merely prone to. 1024 stays well inside
-    # the 4096-token context alongside the prompt, and inside the 2048 ceiling.
-    llm_max_output_tokens: int = 1024
+    # Raised from 512 in M24, and from 1024 in M25.
+    #
+    # M24's raise is what made the single-alert analyst feasible at all: that
+    # response carries nine sections and a list of verified observations, and at
+    # 512 tokens it was cut off mid-JSON. 1024 was sized for that response.
+    #
+    # M25 asks for more - a ten-section sequence analysis *including a structured
+    # timeline of up to 24 entries*, each with an event reference and a statement.
+    # At 1024 the timeline alone can exhaust the budget and the remainder is
+    # truncated, so the raise to 2048 is what makes M25's response shape
+    # producible rather than merely probable. It sits at the 2048 ceiling and well
+    # inside the raised 8192-token context.
+    llm_max_output_tokens: int = 2048
     # The context window requested from the runtime. Pinned rather than inherited:
     # the reference model advertises a 131,072-token context, and a runtime left to
-    # its own default would size the KV cache from that — which is how a 2 GB model
-    # comes to exceed 4 GB of VRAM. 4096 keeps the resident footprint at the
-    # measured ~2.35 GB (M23.8).
-    llm_num_ctx: int = 4096
+    # its own default would size the KV cache from that - which is how a 2 GB model
+    # comes to exceed 4 GB of VRAM. Pinned at both values below for that reason.
+    #
+    # 4096 (M23) kept the resident footprint at the measured ~2.35 GB and was
+    # sufficient for a prompt of up to 8000 characters (roughly 2000 tokens) plus a
+    # 1024-token reply.
+    #
+    # **Raised to 8192 in M25, and the cost is stated rather than glossed over.** A
+    # sequence prompt of up to 8000 characters plus a 2048-token structured reply
+    # needs well over 4000 tokens in total, which leaves no headroom at 4096. The
+    # consequence is that the KV cache roughly doubles: an operator running the
+    # documented 3B model at this value should expect roughly **3.0-3.3 GB**
+    # resident rather than the ~2.35 GB M23 measured, which is tight on a 4 GB
+    # card. An operator on constrained hardware can lower this back to 4096 and
+    # keep the single-alert analyst (M24) fully functional: sequence analysis then
+    # refuses an oversized prompt with a controlled 400, because the prompt bound
+    # is enforced before generation rather than discovered during it.
+    llm_num_ctx: int = 8192
     # How long the runtime is asked to keep the model resident after a request.
     # Pinned for the same reason: with the model using ~2.35 GB of 4 GB, residency
     # is a decision this application makes, not a runtime default that changes

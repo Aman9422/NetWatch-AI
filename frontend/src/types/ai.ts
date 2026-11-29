@@ -183,12 +183,173 @@ export interface AiAnalysisResult {
   readonly disclaimer: string
 }
 
+/**
+ * Relationship strengths, strongest first (M25).
+ *
+ * `direct` and `strong` rest on a persisted identifier — the anchor itself, a
+ * shared deduplication key, an exact device key, or a verified foreign key.
+ * `contextual` is everything weaker, and a shared IP address is *only* ever this:
+ * an address identifies a location at a moment, not a device.
+ */
+export type AiRelationshipStrength = 'direct' | 'strong' | 'contextual' | 'unknown'
+
+/** The four supported sequence event types (M25). */
+export type AiSequenceEventType = 'alert' | 'connection' | 'anomaly' | 'baseline'
+
+/** Why one event belongs in the sequence, as the backend classified it (M25). */
+export interface AiSequenceRelationship {
+  readonly type: string
+  readonly basis: string
+  readonly strength: AiRelationshipStrength
+}
+
+/**
+ * One event on the backend-ordered timeline (M25).
+ *
+ * `event_id` is the reference the analysis must cite, and the backend validated
+ * every citation against the events it supplied before returning this payload.
+ *
+ * `observed_at` is ISO-8601 with an explicit `+00:00`, or `null` when the record
+ * carried no usable timestamp — in which case it arrives in `undated_events`
+ * rather than being placed somewhere in the order.
+ *
+ * `end_at` exists only for a connection, the one source here that spans time. One
+ * connection is one event with an extent, never two events.
+ */
+export interface AiSequenceEvent {
+  readonly event_id: string
+  readonly event_type: AiSequenceEventType
+  readonly observed_at: string | null
+  readonly end_at: string | null
+  readonly relationship: AiSequenceRelationship
+  readonly details: Readonly<Record<string, unknown>>
+  readonly undated: boolean
+}
+
+/**
+ * One source's availability, in M24's closed vocabulary (M25).
+ *
+ * `empty` means the source was read and held nothing. `unavailable`, `failed` and
+ * `identity_unavailable` mean it could not be read, and only the first of those
+ * supports "no activity exists". `retention_note` is set when the window reaches
+ * past the source's retention period, so a gap is missing history rather than
+ * inactivity.
+ */
+export interface AiSequenceSource {
+  readonly name: string
+  readonly state: string
+  readonly note: string
+  readonly retention_note: string
+}
+
+/** The bounded investigation window (M25). */
+export interface AiSequenceWindow {
+  readonly start: string
+  readonly end: string
+  readonly lookback_seconds: number
+  readonly lookforward_seconds: number
+}
+
+/**
+ * What the sequence does and does not contain, measured by the server (M25).
+ *
+ * Every value is calculated from the records actually retrieved and supplied, so
+ * the block cannot overstate its own coverage. `truncated_categories` names the
+ * event types that lost records rather than reporting one opaque flag.
+ */
+export interface AiSequenceCompleteness {
+  readonly window_start: string
+  readonly window_end: string
+  readonly events_total: number
+  readonly events_included: number
+  readonly events_truncated: boolean
+  readonly undated_events: number
+  readonly truncated_categories: readonly string[]
+  readonly sources: Readonly<Record<string, string>>
+}
+
+/** One statement about one supplied event (M25). */
+export interface AiTimelineEntry {
+  readonly event_id: string
+  readonly statement: string
+}
+
+/** A pattern claim with the references that support it (M25). */
+export interface AiSequenceObservation {
+  readonly statement: string
+  readonly evidence_references: readonly string[]
+}
+
+/** Why two or more supplied events appear related (M25). */
+export interface AiRelationshipClaim {
+  readonly statement: string
+  readonly evidence_references: readonly string[]
+  readonly relationship_strength: string
+}
+
+/**
+ * The sequence analysis reply (M25 section 11).
+ *
+ * `timeline` is a list of `{event_id, statement}` pairs rather than a paragraph
+ * because a claim about a specific record has to be checkable: the backend
+ * validated every `event_id` here against the events it supplied. The *order* the
+ * page renders comes from `events` on the result, never from this list.
+ *
+ * There is deliberately no numeric confidence anywhere in this shape.
+ */
+export interface AiSequenceAnalysis {
+  readonly executive_summary: string
+  readonly timeline: readonly AiTimelineEntry[]
+  readonly key_observations: readonly AiSequenceObservation[]
+  readonly relationship_analysis: readonly AiRelationshipClaim[]
+  readonly possible_patterns: readonly string[]
+  readonly changes_and_anomalies: readonly string[]
+  readonly unknowns: readonly string[]
+  readonly recommended_investigation: readonly string[]
+  readonly assessment_limitations: string
+  readonly confidence_basis: string
+}
+
+/** Payload of `POST /api/v1/ai/alerts/{id}/analyze-sequence` (M25). */
+export interface AiSequenceResult {
+  readonly alert_id: number
+  readonly status: string
+  readonly generated_at: string
+  readonly model: string
+  readonly window: AiSequenceWindow
+  /** The backend-ordered timeline. This is the order the page renders. */
+  readonly events: readonly AiSequenceEvent[]
+  /** Records with no usable timestamp, kept out of the order. */
+  readonly undated_events: readonly AiSequenceEvent[]
+  readonly sources: readonly AiSequenceSource[]
+  readonly completeness: AiSequenceCompleteness
+  /** Event ids withheld to fit the evidence budget. Non-empty means a subset. */
+  readonly dropped_events: readonly string[]
+  /** The recovered M8 device identity, or `null` when none was recovered. */
+  readonly device_key: string | null
+  readonly device_basis: string
+  readonly analysis: AiSequenceAnalysis
+  readonly prompt_chars: number
+  readonly output_tokens: number
+  readonly duration_ms: number
+  readonly done_reason: string
+  readonly disclaimer: string
+}
+
 /** Every state, in the order a page presents them. */
 export const AI_STATES: readonly AiState[] = [
   'disabled',
   'unreachable',
   'model_missing',
   'ready',
+]
+
+/** Every relationship strength, strongest first, for a legend or a sort. */
+export const RELATIONSHIP_STRENGTHS: readonly AiRelationshipStrength[] = [
+  'direct',
+  'strong',
+  'contextual',
+  'unknown',
 ]
 
 /** Return whether `value` is a known state. */

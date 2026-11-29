@@ -35,6 +35,7 @@ import type { AlertLifecycleAction, AlertSeverity, AlertStatus } from '@/types'
 import type { ApiError } from '@/services'
 import { AlertLifecycleActions } from './AlertLifecycleActions'
 import { AiAnalystPanel } from './AiAnalystPanel'
+import { AiSequencePanel } from './AiSequencePanel'
 import { EvidenceList } from './EvidenceList'
 
 /** A readable label for a lifecycle state. */
@@ -266,6 +267,11 @@ export function AlertDetailPanel({ alertId, onBack, transition }: AlertDetailPan
           {/* M24: placed immediately after the evidence list, because the analysis
               explains that evidence and is meaningless without it above. */}
           <AiAnalystPanel alertId={alert.alert_id} />
+
+          {/* M25: directly below M24, because both explain the same evidence and an
+              operator should be able to move between a single-alert reading and a
+              sequence reading without leaving the page. */}
+          <AiSequencePanel alertId={alert.alert_id} />
         </>
       )}
     </div>

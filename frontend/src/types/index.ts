@@ -182,13 +182,25 @@ export type {
   AiEvidenceCompleteness,
   AiModel,
   AiModelList,
+  AiRelationshipClaim,
+  AiRelationshipStrength,
+  AiSequenceAnalysis,
+  AiSequenceCompleteness,
+  AiSequenceEvent,
+  AiSequenceEventType,
+  AiSequenceObservation,
+  AiSequenceRelationship,
+  AiSequenceResult,
+  AiSequenceSource,
+  AiSequenceWindow,
   AiState,
   AiStatus,
   AiTestRequest,
   AiTestResult,
+  AiTimelineEntry,
   AiVerifiedObservation,
 } from './ai'
-export { AI_STATES, isAiReady, isAiState } from './ai'
+export { AI_STATES, RELATIONSHIP_STRENGTHS, isAiReady, isAiState } from './ai'
 
 export type {
   DatabaseState,

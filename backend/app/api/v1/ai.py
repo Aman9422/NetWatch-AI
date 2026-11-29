@@ -53,8 +53,18 @@ from app.ai import (
     get_ai_service,
 )
 from app.ai.analyst.evidence import AlertEvidenceCollector
+from app.ai.analyst.sequence.collector import (
+    CollectorConfig,
+    SequenceCollector,
+    SequenceWindowError,
+)
+from app.ai.analyst.sequence.service import (
+    InsufficientSequenceError,
+    SequenceAnalyst,
+)
 from app.ai.analyst.service import AlertAnalyst
 from app.api.common import (
+    ApiError,
     BadRequestError,
     ConflictError,
     ErrorCode,
@@ -63,10 +73,36 @@ from app.api.common import (
     success_payload,
 )
 from app.schemas.ai_analyst import AiAnalysisData
+from app.schemas.ai_sequence import (
+    AiSequenceData,
+    SequenceEventView,
+    SequenceRelationshipView,
+    SequenceSourceView,
+    SequenceWindowView,
+)
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter()
+
+
+class SequenceValidationError(ApiError):
+    """The sequence could not be built from what the store holds (422).
+
+    ``422`` rather than ``400``: the request was well formed and named a real
+    alert, but the *records* cannot support the analysis that was asked for. That
+    is the documented status M13.6 assigns to a validation failure, and it keeps
+    this distinct from the LLM failures, which are ``503``/``409`` because they
+    are about the runtime rather than about the evidence.
+
+    Deliberately *not* routed through :func:`_to_api_error`: adding a
+    sequence-construction reason to the LLM reason vocabulary would say the model
+    was involved in a decision reached before it was called.
+    """
+
+    status_code = 422
+    default_code = ErrorCode.INVALID_REQUEST
+    default_field = "alert_id"
 
 
 def get_service() -> AiService:
@@ -103,6 +139,35 @@ def get_analyst(service: AiService = Depends(get_service)) -> AlertAnalyst:
         correlation=get_correlation_engine().registry,
     )
     return AlertAnalyst(collector=collector, service=service)
+
+
+def get_sequence_analyst(
+    service: AiService = Depends(get_service),
+) -> SequenceAnalyst:
+    """Build the M25 sequence analyst over the shared service.
+
+    The same construction shape as :func:`get_analyst`, and for the same reason:
+    the analyst receives the M23 service rather than building one, so a sequence
+    analysis shares the instance's enabled switch, prompt bound, single generation
+    slot and timeout by construction instead of by being written carefully.
+
+    The collector's window and retention values come from settings, so an operator
+    tunes a sequence's reach with configuration rather than with a query
+    parameter — a client cannot widen the window it is analysed over.
+    """
+    from app.alerts.queries import AlertQueries
+    from app.config.settings import settings
+    from app.persistence.session_factory import app_session_factory
+
+    collector = SequenceCollector(
+        queries=AlertQueries(session_factory=app_session_factory),
+        session_factory=app_session_factory,
+        config=CollectorConfig(
+            anomaly_retention_days=settings.anomaly_retention_days,
+            baseline_retention_days=settings.baseline_retention_days,
+        ),
+    )
+    return SequenceAnalyst(collector=collector, service=service)
 
 
 def _to_api_error(exc: LlmError) -> Exception:
@@ -354,6 +419,141 @@ def analyze_alert(
     )
     return success_payload(
         "Alert analysis completed", payload.model_dump(mode="json")
+    )
+
+
+@router.post("/alerts/{alert_id}/analyze-sequence", response_model=None)
+def analyze_sequence(
+    alert_id: int,
+    analyst: SequenceAnalyst = Depends(get_sequence_analyst),
+) -> dict:
+    """Explain the bounded sequence of records around one alert (M25).
+
+    The request carries **only** the alert id. There is no field for an event
+    list, an evidence payload, a query, a device key, a model or a host, so a
+    client cannot supply its own sequence or widen the window it is analysed
+    over — the analysis is grounded in the server's own records or refused.
+
+    **The backend owns the timeline.** The events are retrieved, related, ordered
+    and bounded before the model is called, and the ``events`` list in this
+    payload is that ordered sequence rather than the model's rendering of it. The
+    model's own timeline entries are statements *about* those events and every one
+    is citation-checked against the set actually supplied.
+
+    **Sequence construction failures are not LLM failures.** A missing anchor
+    timestamp or a sequence with no neighbours is a ``422`` naming what was wrong,
+    because nothing was generated and the runtime is not implicated. Only a
+    generation failure reaches :func:`_to_api_error`.
+
+    Raises:
+        NotFoundError: If no alert has this id.
+        SequenceValidationError: If the anchor has no usable timestamp, or the
+            window holds no record other than the anchor.
+        ConflictError: If another generation already holds the only slot.
+        ServiceUnavailableError: If local AI is disabled, the runtime or model is
+            unavailable, or the generation timed out.
+        BadRequestError: If the evidence cannot fit the configured prompt budget.
+    """
+    try:
+        result = analyst.analyze(alert_id)
+    except SequenceWindowError as exc:
+        logger.info("Sequence refused for alert %s: no usable timestamp", alert_id)
+        raise SequenceValidationError(
+            str(exc),
+            code=ErrorCode.INVALID_REQUEST,
+            field="alert_timestamp",
+        ) from exc
+    except InsufficientSequenceError as exc:
+        logger.info("Sequence refused for alert %s: no neighbours", alert_id)
+        raise SequenceValidationError(
+            str(exc),
+            code=ErrorCode.INVALID_REQUEST,
+            field="sequence",
+        ) from exc
+    except LlmError as exc:
+        raise _to_api_error(exc) from exc
+    except ValueError as exc:
+        # The evidence set cannot fit the prompt budget. A configuration problem,
+        # so a 400 naming the budget is more useful than an opaque 500.
+        logger.info("Sequence evidence refused for alert %s: %s", alert_id, exc)
+        raise BadRequestError(
+            "The evidence for this sequence does not fit the configured prompt "
+            "budget. Raise LLM_MAX_PROMPT_CHARS and try again.",
+            code=ErrorCode.INVALID_REQUEST,
+            field="llm_max_prompt_chars",
+        ) from exc
+
+    if result is None:
+        raise NotFoundError(
+            f"Alert {alert_id} not found",
+            code=ErrorCode.NOT_FOUND,
+            field="alert_id",
+        )
+
+    evidence = result.evidence
+    payload = AiSequenceData(
+        alert_id=result.alert_id,
+        generated_at=_utc_now_iso(),
+        model=result.model,
+        window=SequenceWindowView(
+            start=evidence.completeness.window_start,
+            end=evidence.completeness.window_end,
+            lookback_seconds=evidence.window.lookback_seconds,
+            lookforward_seconds=evidence.window.lookforward_seconds,
+        ),
+        events=[_event_view(event) for event in evidence.ordered_events()],
+        undated_events=[_event_view(event) for event in evidence.undated_events],
+        sources=[
+            SequenceSourceView(
+                name=source.name,
+                state=source.state,
+                note=source.note,
+                retention_note=source.retention_note,
+            )
+            for source in evidence.sources
+        ],
+        completeness=result.completeness,
+        dropped_events=result.dropped_events,
+        device_key=evidence.device_key,
+        device_basis=evidence.device_basis,
+        analysis=result.analysis,
+        prompt_chars=result.prompt_chars,
+        output_tokens=result.output_tokens,
+        duration_ms=result.duration_ms,
+        done_reason=result.done_reason,
+    )
+    logger.info(
+        "Sequence analysis completed for alert %s: %d event(s), %d timeline "
+        "entr(ies), %d output token(s)",
+        alert_id,
+        len(payload.events),
+        len(result.analysis.timeline),
+        result.output_tokens,
+    )
+    return success_payload(
+        "Sequence analysis completed", payload.model_dump(mode="json")
+    )
+
+
+def _event_view(event) -> SequenceEventView:
+    """Project one sequence event onto its wire shape.
+
+    The relationship is copied rather than derived, so the strength the page shows
+    is the one the backend classified and the one the prompt carried — three
+    renderings of a single decision rather than three chances to disagree.
+    """
+    return SequenceEventView(
+        event_id=event.event_id,
+        event_type=event.event_type,
+        observed_at=event.observed_at,
+        end_at=event.end_at,
+        relationship=SequenceRelationshipView(
+            type=event.relationship.type,
+            basis=event.relationship.basis,
+            strength=event.relationship.strength,
+        ),
+        details=dict(event.details),
+        undated=event.undated,
     )
 
 

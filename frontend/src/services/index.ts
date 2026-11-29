@@ -141,6 +141,7 @@ export {
 export {
   AI_TEST_TIMEOUT_MS,
   analyzeAlert,
+  analyzeSequence,
   fetchAiModels,
   fetchAiStatus,
   testAiGeneration,

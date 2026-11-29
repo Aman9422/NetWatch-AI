@@ -21,7 +21,13 @@
 
 import { apiGet, apiPost } from './client'
 import { AiPaths } from './endpoints'
-import type { AiAnalysisResult, AiModelList, AiStatus, AiTestResult } from '@/types'
+import type {
+  AiAnalysisResult,
+  AiModelList,
+  AiSequenceResult,
+  AiStatus,
+  AiTestResult,
+} from '@/types'
 
 /**
  * How long a test generation may take before the browser gives up.
@@ -98,6 +104,38 @@ export function analyzeAlert(
   signal?: AbortSignal,
 ): Promise<AiAnalysisResult> {
   return apiPost<AiAnalysisResult>(AiPaths.analyze(alertId), {
+    timeoutMs: AI_TEST_TIMEOUT_MS,
+    signal,
+  })
+}
+
+/**
+ * `POST /api/v1/ai/alerts/{id}/analyze-sequence` — explain the bounded sequence
+ * of persisted records around one alert (M25).
+ *
+ * The alert id is the whole request here too. There is no field for an event
+ * list, a device key, a time window or a query, so a browser can neither supply
+ * its own sequence nor widen the window the server retrieves over. The server
+ * selects the events, orders them, classifies each relationship and validates
+ * every citation before answering, which is why the payload returned here can be
+ * rendered as a timeline rather than as a paragraph someone has to trust.
+ *
+ * The longer timeout matters more here than for `analyzeAlert`: M25's reply
+ * carries ten sections instead of nine, and a local model generating up to 2048
+ * output tokens behind a 60-second server budget would be aborted mid-flight by
+ * the client's 15-second default.
+ *
+ * A `409` means the single generation slot is busy, a `503` means local AI is
+ * disabled, the runtime is down or the model is missing, and a `422` means the
+ * *sequence* could not be established — a missing anchor timestamp, or too few
+ * related records to describe a sequence at all. All three are conditions the
+ * panel renders; none is a reason to retry blindly.
+ */
+export function analyzeSequence(
+  alertId: number,
+  signal?: AbortSignal,
+): Promise<AiSequenceResult> {
+  return apiPost<AiSequenceResult>(AiPaths.analyzeSequence(alertId), {
     timeoutMs: AI_TEST_TIMEOUT_MS,
     signal,
   })
