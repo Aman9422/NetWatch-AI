@@ -456,6 +456,30 @@ class Settings(BaseSettings):
     anomaly_default_page_size: int = 100
     anomaly_max_page_size: int = 500
 
+    # Investigations (M26)
+    # Default and maximum page size for investigation listings. Bounded for the
+    # same reason every other collection is (M13.24): a client must not be able to
+    # ask for every investigation ever created in one response.
+    investigation_default_page_size: int = 50
+    investigation_max_page_size: int = 500
+    # Longest operator-written note the API accepts, in characters. Bounded
+    # before persistence so a single paste cannot turn one note into an unbounded
+    # row; the model's own context budget never sees this text (M26 §10).
+    investigation_note_max_chars: int = 20000
+    # Most links one investigation may carry. A cap rather than a total: an
+    # investigation with a thousand links is a bulk import, not an operator's
+    # reading list, and an uncapped link table makes every detail read unbounded.
+    investigation_max_links: int = 500
+    # Largest serialised analysis snapshot the API will store, in characters.
+    #
+    # Sized against measured payloads: M25's live run returned a 674-token reply
+    # over a 6390-character prompt, and the whole ``AiSequenceData`` payload with
+    # its events came to roughly 20-25 kB of JSON. 256 kB leaves an order of
+    # magnitude of headroom for a larger sequence while still refusing a runaway
+    # payload — and refusing is the behaviour (M26 §6): an oversized snapshot is
+    # an error rather than a silently truncated record presented as complete.
+    investigation_snapshot_max_chars: int = 262144
+
     # Local LLM integration (M23)
     # Master switch for the M23 infrastructure. **Disabled by default**, because a
     # local model costs several gigabytes of RAM and minutes of an operator's
@@ -549,6 +573,38 @@ class Settings(BaseSettings):
     # between versions. A short window keeps the second test fast without holding
     # the card indefinitely (M23.8).
     llm_keep_alive: str = "5m"
+
+    @model_validator(mode="after")
+    def _validate_investigation_configuration(self) -> "Settings":
+        """Refuse an unusable investigation configuration at startup (M26 §6).
+
+        Each of the five values bounds something that would otherwise be
+        unbounded: a page, a note, a link count or a stored snapshot. A
+        configuration that disables one of those bounds is a mistake worth
+        naming at startup rather than discovering when a request arrives.
+
+        Raises:
+            ValueError: If a page size is not positive, the default exceeds the
+                maximum, or a text/limit bound is not positive.
+        """
+        if self.investigation_default_page_size < 1:
+            raise ValueError("investigation_default_page_size must be at least 1")
+        if self.investigation_max_page_size < 1:
+            raise ValueError("investigation_max_page_size must be at least 1")
+        if self.investigation_default_page_size > self.investigation_max_page_size:
+            raise ValueError(
+                "investigation_default_page_size must not exceed "
+                "investigation_max_page_size"
+            )
+        if self.investigation_note_max_chars < 1:
+            raise ValueError("investigation_note_max_chars must be at least 1")
+        if self.investigation_max_links < 1:
+            raise ValueError("investigation_max_links must be at least 1")
+        if self.investigation_snapshot_max_chars < 1:
+            raise ValueError(
+                "investigation_snapshot_max_chars must be at least 1"
+            )
+        return self
 
     @model_validator(mode="after")
     def _validate_llm_configuration(self) -> "Settings":

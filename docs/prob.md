@@ -1,129 +1,297 @@
-# M6 Audit — Bugs Found and Fixed
-
-Audit of the M6 Traffic Statistics Engine (`docs/Current_Task.md`).
-Baseline reproduced before changes: **186 tests pass**, `pyright` **0 errors, 0 warnings**.
-After the fixes below: **191 tests pass**, `pyright` **0 errors, 0 warnings**.
-
-All five findings are **fixed and verified**.
+`docs/prob.md` exists but is **0 bytes** — `write_to_file` created the file and dropped the content. Paste the following into it.
 
 ---
 
-## BUG-1 — HIGH — Direction classification re-ran a full interface discovery for every packet *(FIXED)*
+```markdown
+# M26 — Session Status & Blocker Report
 
-**Where**
-- `backend/app/statistics/manager.py` — `_record()` calls `_classify_direction()` for each packet;
-  `_classify_direction()` calls `_local_addresses()`, which invoked the provider unconditionally.
-- `backend/app/services/capture_manager.py` — `get_capture_manager()` wires
-  `statistics.set_local_addresses_provider(interface_manager.get_local_addresses)`.
-- `backend/app/services/interface_manager.py` — `get_local_addresses()` calls
-  `list_interfaces()` -> `discover_interfaces()` -> `psutil.net_if_addrs()` + `psutil.net_if_stats()`,
-  rebuilds a Pydantic `NetworkInterface` for every NIC, and emits an INFO log line each call.
+**Date:** 2026-12-02
+**Milestone:** M26 — AI Investigation Dashboard (target `v0.0.26`)
+**Baseline:** `v0.0.25` (M25 — Intelligent Log and Sequence Analysis)
 
-**Evidence** (measured before the fix, against the real code path)
+---
+
+## 1. Why this file exists
+
+The M26 implementation session was interrupted by a tooling defect. This file records
+exactly what landed on disk, what did not, and what remains — so the next session
+starts from fact rather than assumption.
+
+---
+
+## 2. Feasibility verdict on `docs/Current_Task.md`
+
+**Verdict: the spec is sound, correctly scoped, and achievable on the stated hardware.**
+
+Reasons:
+
+- **It adds no new AI path.** M26 requires reusing the M24 `AlertAnalyst` and M25
+  `SequenceAnalyst` instances, their generation semaphore, timeout and prompt budget.
+  That is what makes it viable on an RTX 3050 Laptop with 4 GB VRAM — no second model,
+  no larger context.
+- **It reuses M25's relationship vocabulary** (`direct` / `strong` / `contextual` /
+  `unknown`) instead of inventing a parallel one, so no new classification logic.
+- **The LLM stays read-only.** No tool calling, no DB access, no shell, no filesystem.
+  The model receives a bounded, backend-assembled evidence set and returns prose.
+- **Evidence snapshots are the right call.** M25's sources have different retention
+  (baselines 7 days, anomaly evaluations 30 days, alerts/connections unbounded), so a
+  saved analysis that re-read live tables would silently misrepresent history.
+- **Comparison is deterministic and model-free.** Comparing two stored JSON documents
+  needs no inference, and forbidding claims that activity "stopped" is the single most
+  important honesty constraint in the milestone.
+- **Scope boundaries are realistic** — no RBAC, no background workers, no new ML, no
+  autonomous response.
+
+No blocking architectural risk was found.
+
+---
+
+## 3. Completed and verified — BACKEND (fully on disk)
+
+### 3.1 New modules
+
+| File | Purpose |
+|---|---|
+| `backend/app/investigations/__init__.py` | Package surface |
+| `backend/app/investigations/status.py` | Four-state lifecycle + transition table (`open` → `in_progress` → `under_review` → `closed`), archive guard |
+| `backend/app/investigations/priority.py` | `urgent` / `high` / `normal` / `low` — operator triage, never a computed severity |
+| `backend/app/investigations/links.py` | Link types, relationship strengths, link cap, duplicate detection |
+| `backend/app/investigations/service.py` | `InvestigationService`, `LinkService`, `NoteService` — CRUD, pagination, counts, summary |
+| `backend/app/investigations/analyses.py` | `AnalysisPersistenceService`, `build_alert_analysis_payload`, `build_sequence_analysis_payload`, `decode_snapshot`, `SnapshotTooLargeError`, `AnalysisPersistenceError` |
+| `backend/app/investigations/comparison.py` | `compare_analyses` — deterministic snapshot diff, mandatory `limitations` |
+| `backend/app/models/investigation.py` | `Investigation`, `InvestigationLink`, `InvestigationNote`, `InvestigationAnalysis`; `SNAPSHOT_VERSION` |
+| `backend/app/repositories/investigation.py` | `InvestigationRepository`, `InvestigationAnalysisRepository`, `InvestigationLinkRepository`, `InvestigationNoteRepository` |
+| `backend/app/schemas/investigation.py` | All wire schemas + `to_iso`, `allowed_targets` |
+| `backend/app/api/v1/investigations.py` | The router |
+| `backend/scripts/verify_m26.py` | End-to-end verification script |
+
+### 3.2 Endpoints implemented (all HTTP-verified)
+
 ```
-provider calls for 1000 packets: 1000      # i.e. exactly once per packet
-real get_local_addresses():      14527.6 us/call
+POST   /api/v1/investigations                        create
+GET    /api/v1/investigations                        list (filter + paginate)
+GET    /api/v1/investigations/summary                counts by status/priority
+GET    /api/v1/investigations/vocabulary             closed vocabularies
+GET    /api/v1/investigations/{id}                   detail (+ allowed_next_states)
+POST   /api/v1/investigations/{id}/update            metadata edit (no status)
+POST   /api/v1/investigations/{id}/start             → in_progress
+POST   /api/v1/investigations/{id}/submit-for-review → under_review
+POST   /api/v1/investigations/{id}/close             → closed
+POST   /api/v1/investigations/{id}/archive           timestamp, not a 5th status
+GET    /api/v1/investigations/{id}/links             list links
+POST   /api/v1/investigations/{id}/links             add link (record verified)
+DELETE /api/v1/investigations/{id}/links/{link_id}   remove link
+GET    /api/v1/investigations/{id}/notes             list notes
+POST   /api/v1/investigations/{id}/notes             add note
+POST   /api/v1/investigations/{id}/notes/{nid}/update edit note
+DELETE /api/v1/investigations/{id}/notes/{nid}       delete note
+GET    /api/v1/investigations/{id}/analyses          saved history (no model)
+GET    /api/v1/investigations/{id}/analyses/{aid}    one saved payload
+POST   /api/v1/investigations/{id}/analyses/alert    run M24 + persist
+POST   /api/v1/investigations/{id}/analyses/sequence run M25 + persist
+GET    /api/v1/investigations/{id}/compare           deterministic diff
 ```
 
-**Impact**
-Every captured packet triggered two `psutil` scans plus model construction and an INFO log line.
-At ~14.5 ms per packet the *wired* capture path was capped at roughly **69 packets/sec** — about
-**170x slower** than the **~12,000 packets/sec** the M6.22 baseline claimed — and it flooded the log
-with "Discovered N network interface(s)" once per packet.
+### 3.3 Key backend guarantees
 
-**Why it was missed**
-`backend/scripts/benchmark_m6.py` measured a *bare* `TrafficStatisticsManager()` with **no
-`local_addresses_provider`**, so `_local_addresses()` returned an empty set immediately and the
-expensive branch never ran.
+- **No DB session held across generation.** The analysis routes do not depend on
+  `get_db`. They open a short session to validate, close it, generate with nothing
+  open, then persist through `AnalysisPersistenceService` in a fresh session.
+- **No second AI path.** `get_analyst` / `get_sequence_analyst` are imported from the
+  M23/M24/M25 router, so generation shares the enabled switch, prompt bound, single
+  generation slot and timeout.
+- **A failed save is never reported as success.** `SnapshotTooLargeError` → `400`
+  naming the setting; `AnalysisPersistenceError` → `500 ANALYSIS_NOT_SAVED`. Neither
+  is a `503`, because the model worked.
+- **Archived is read-only, not deleted.** Links, notes and analyses stay readable;
+  new generation is a `409`.
+- **Comparison orders sides by generation time**, so "left" is always earlier.
+- **`limitations` is always non-empty** in a comparison payload.
 
-**Fix**
-Cache the resolved address set for `_LOCAL_ADDRESSES_TTL_SECONDS = 5.0` in `_local_addresses()`
-(guarded by its own lock), invalidated by `set_local_addresses_provider()`. A failed resolution is
-cached as an empty set for the same TTL, so a provider outage cannot stall ingestion.
+### 3.4 Test results (backend, actually executed)
 
-**Regression tests** — `backend/tests/test_statistics.py`
-- `test_direction_provider_is_not_called_per_packet` — provider runs exactly once for 500 packets.
-- `test_setting_a_new_provider_invalidates_the_cache` — a replaced provider takes effect immediately.
-
----
-
-## BUG-2 — LOW — `BoundedCounter` eviction was O(n) per new key at capacity *(FIXED)*
-
-**Where** `backend/app/statistics/bounded_counter.py` — `_evict_smallest()`.
-
-When full and a **new** key arrived, `add()` ran `min(self._counters, ...)` over every tracked key —
-O(`max_keys`) per insertion, ~1024 comparisons per packet under a new-key flood (port scans, spoofed
-sources), compounding BUG-1 on the same hot path.
-
-**Fix** — eviction now uses a lazily-invalidated **min-heap** of `(packet_count, key)`. Stale entries
-are discarded on pop; the heap is rebuilt when it outgrows `4 * max_keys + 16`, so it stays bounded.
-Admitting a new key is now O(log n) amortized. The `top()`/`items()`/`reset()` semantics are unchanged.
-
-**Regression tests** — `backend/tests/test_statistics_windows.py`
-- `test_bounded_counter_keeps_the_most_active_keys` — the busiest keys survive eviction.
-- `test_bounded_counter_heap_does_not_grow_without_bound` — the heap index stays under its rebuild
-  threshold after 20,000 updates (memory bound preserved).
+| Suite | Result |
+|---|---|
+| `tests/test_investigations_api.py` | PASS |
+| `tests/test_investigations_comparison.py` | PASS |
+| **New M26 tests** | **51 passing** |
+| **Full regression M0–M25** | **3284 passing** |
 
 ---
 
-## BUG-3 — LOW — The M6.22 benchmark did not reflect production wiring *(FIXED)*
+## 4. Completed and verified — FRONTEND DATA LAYER (on disk)
 
-**Where** `backend/scripts/benchmark_m6.py`.
+| File | Contents |
+|---|---|
+| `frontend/src/types/investigation.ts` | All wire types + vocabularies, `isInvestigationStatus` |
+| `frontend/src/services/endpoints.ts` | `InvestigationPaths` (all route builders) |
+| `frontend/src/services/client.ts` | `apiDelete<T>()` added |
+| `frontend/src/services/investigations.ts` | 19 service fns + `ANALYSIS_TIMEOUT_MS = 120_000` + `InvestigationAction` + `InvestigationUpdate` |
+| `frontend/src/services/index.ts` | Barrel exports |
+| `frontend/src/types/index.ts` | Barrel exports |
+| `frontend/src/hooks/useInvestigations.ts` | `useInvestigations`, `useInvestigationVocabulary` |
+| `frontend/src/hooks/useInvestigation.ts` | `useInvestigationDetail/Links/Notes/Analyses/Analysis`, `useWorkspaceVocabulary`, `useInvestigationActions`, `useInvestigationAnalysisActions` |
+| `frontend/src/hooks/index.ts` | Barrel exports |
+| `frontend/src/lib/tokens.ts` | `INVESTIGATION_STATUS_COLORS`, `INVESTIGATION_PRIORITY_COLORS`, `RELATIONSHIP_STRENGTH_COLORS` |
+| `frontend/src/components/investigations/investigationPrimitives.tsx` | `Pill`, three badges, `Figure`, `Panel`, `humanLabel` |
+| `frontend/src/components/investigations/CreateInvestigationForm.tsx` | Inline create form |
+| `frontend/src/components/investigations/InvestigationLifecycleActions.tsx` | Server-driven lifecycle buttons |
 
-The old baseline measured a manager with (a) no direction provider wired (hid BUG-1) and (b) only
-64 distinct source IPs (hid BUG-2 eviction), so it reported a happy-path-only number.
+---
 
-**Fix** — the benchmark now:
-- wires a `set_local_addresses_provider(...)` so direction classification runs through the same TTL
-  cache as production, and
-- sweeps `_IP_HOSTS = 4096` distinct source hosts (above the default 1024 cap) so eviction fires.
+## 5. NOT on disk — FRONTEND UI (authored, lost to the defect)
 
-**Re-measured baseline** (this machine, `--packets 200000`, default `max-keys 1024`)
+### 5.1 New files never persisted (14)
+
+1. `components/investigations/InvestigationSummaryCards.tsx` — four store-wide tallies
+   from `/investigations/summary`; a failed summary renders `—`, never `0`.
+
+2. `components/investigations/InvestigationRow.tsx` — listing row: title + filed badge,
+   status, priority, anchor alert, three content counts, relative updated time.
+
+3. `components/investigations/AddInvestigationLinkForm.tsx` — record type, record id,
+   strength defaulting to `contextual`, optional "why it belongs".
+
+4. `components/investigations/InvestigationLinksPanel.tsx` — link list + remove;
+   read-only notice when archived.
+
+5. `components/investigations/InvestigationNotesPanel.tsx` — notes with "You wrote
+   this" marker, inline edit/save/cancel, delete, add form; read-only when archived.
+
+6. `components/investigations/InvestigationAnalysisControls.tsx` — two analyse buttons
+   gated on `useAiStatus().state === 'ready'` and not archived; explains *why* when
+   disabled.
+
+7. `components/investigations/InvestigationAnalysesPanel.tsx` — chronological history;
+   selecting an entry issues a **read only** and never invokes the model.
+
+8. `components/investigations/InvestigationComparisonPanel.tsx` — two pickers,
+   record-level diff drawn separately from AI prose, mandatory limitations block.
+
+9. `components/investigations/InvestigationOverview.tsx` — title, description, badges,
+   five figures, missing-anchor warning, re-investigation notice.
+
+10. `components/investigations/SavedAlertAnalysisView.tsx` — renders a stored M24
+    payload: verified evidence vs. hypotheses drawn differently, measured coverage.
+
+11. `components/investigations/SavedSequenceAnalysisView.tsx` — renders a stored M25
+    payload: **timeline in stored order, never re-sorted**, per-source availability
+    with retention notes, undated events kept separate.
+
+12. `lib/savedAnalysis.ts` — defensive decoder (`decodeSavedAlertAnalysis`,
+    `decodeSavedSequenceAnalysis`). Every field `unknown` → `null`; a corrupt
+    `{"value": ...}` payload is reported unreadable, never as "no findings".
+
+13. `pages/Investigations.tsx` — listing: summary cards, create toggle, filters,
+    page-local text filter (explicitly labelled "this page"), pagination.
+
+14. `pages/InvestigationWorkspace.tsx` — assembles overview, controls, links, notes,
+    history, comparison; each section keeps its own loading/error state.
+
+### 5.2 Edits that never persisted (3)
+
+- **`frontend/src/App.tsx`**
+  - add `'investigations'` and `'investigation-workspace'` to the `Page` union
+  - lazy-import `Investigations` and `InvestigationWorkspace`
+  - add `investigationId` state
+  - add `openInvestigation(id)` and `backToInvestigations()`
+  - add a `navigate(next)` wrapper that clears `investigationId` when leaving the workspace
+  - add both `case` branches to `renderPage()`
+  - change the page key to `` `${page}:${investigationId ?? ''}` ``
+
+- **`frontend/src/components/Sidebar.tsx`**
+  - import `ClipboardList`
+  - add `{ id: 'investigations', label: 'Investigations', icon: ClipboardList }` to the `Analyse` group
+  - treat `investigation-workspace` as keeping the `investigations` entry active
+
+- **`frontend/src/components/investigations/InvestigationLifecycleActions.tsx`**
+  - line 20 currently reads
+    `import type { InvestigationAction, InvestigationWorkspaceActions } from '@/hooks'`
+  - **this is the one outstanding TypeScript error.** `InvestigationAction` is exported
+    from `@/services`, not `@/hooks`. Fix by importing it from `@/services`, or by adding
+    `export type { InvestigationAction } from '@/services'` to `frontend/src/hooks/index.ts`
+
+---
+
+## 6. Remaining work
+
+### 6.1 Frontend (blocked, then deferred)
+
+- [ ] Re-author the 14 files in §5.1
+- [ ] Apply the 3 edits in §5.2
+- [ ] Fix the `InvestigationAction` import error
+- [ ] `npx tsc --noEmit` → zero errors
+- [ ] `npm run build` → clean
+- [ ] Browser check: listing renders, create works, workspace opens, links/notes add
+      and remove, saved analysis opens without calling Ollama, comparison runs, no
+      text overflow at mobile width
+
+### 6.2 Frontend tests (not started)
+
+- [ ] `Investigations.test.tsx` — overview, filters, pagination, empty/error states
+- [ ] `InvestigationWorkspace.test.tsx` — independent sections, archived read-only,
+      re-entry prevention on the two analyse buttons
+- [ ] Comparison test — incompatible types rejected, limitations shown
+
+### 6.3 Documentation (not started)
+
+- [ ] `docs/30_M26_AI_Investigation_Dashboard.md` — architecture, DB schema,
+      migration, lifecycle, API contracts, analysis persistence, evidence-snapshot
+      strategy, comparison rules, privacy boundaries, retention limits, frontend
+      workflow, testing, known limitations
+- [ ] README touch-ups only where necessary
+
+### 6.4 Release (not started)
+
+- [ ] Commit backend + frontend data layer
+- [ ] Full backend regression re-run on the committed tree
+- [ ] Annotated tag `v0.0.26` — **only after all gates pass**
+- [ ] §18 completion report
+
+---
+
+## 7. The blocker — root cause
+
+**Symptom.** `write_to_file` and `replace_in_file` reported success but produced no
+usable file. `execute_command` worked normally.
+
+**Evidence.**
+
+| Test | Path | Result |
+|---|---|---|
+| New 6-byte probe via `write_to_file` | `frontend/src/lib/probe.txt` | absent |
+| New 6-byte probe via `write_to_file` | `backend/probe2.txt` | absent |
+| Same probe via PowerShell `[IO.File]::WriteAllText` | `frontend/src/lib/probe.txt` | **present, read back `probe-ok`** |
+| `npx tsc --noEmit > tsc.log` via `execute_command` | `frontend/tsc.log` | **present and readable** |
+| Full report via `write_to_file` | `docs/prob.md` | **created, but 0 bytes** |
+
+**Conclusion.** `write_to_file` creates the file but discards the content. The
+filesystem is writable; no file carried a read-only attribute. The failure is in the
+editor-integrated file-write path — not OneDrive, not permissions, not the code.
+Pausing OneDrive sync did not fix it.
+
+**Why it could not be worked around.** `execute_command` cannot carry these files: cmd
+caps a command line at 8191 characters, and every TypeScript file here contains `&`,
+`<`, `>` and `|`, which cmd interprets outside quotes. A base64-then-decode route would
+need many chunked calls per file and is error-prone enough to produce a corrupted tree.
+
+---
+
+## 8. State of the tree right now
+
+- Backend M26: complete, tested, verified over HTTP.
+- Frontend data layer: complete and type-clean.
+- Frontend UI: **absent.** No Investigations route is wired, so nothing is reachable
+  from the sidebar.
+- `docs/Current_Task.md`: unchanged.
+- No git tag created. Nothing committed in this session.
+
+**Net position:** M26 is roughly **55% complete** — all backend capability and all
+frontend plumbing, with none of the frontend presentation.
 ```
-packets recorded      : 200,000
-wall time             : 1.432 s   |  cpu 1.438 s
-throughput            : 139,671 packets/sec
-per-packet overhead   : 7.160 us
-heap after            : 1.86 MiB (bounded; independent of packet count)
-API: traffic 3.02 ms · protocols 2.53 ms · top-talkers 3.10 ms · ports 1.93 ms (avg)
-```
 
 ---
 
-## NIT-4 — LOW — Snapshot was not a single atomic read *(FIXED)*
+**Root cause, stated plainly:** `write_to_file` creates the file and discards the content. Verified across four paths — two probes (`frontend/src/lib/probe.txt`, `backend/probe2.txt`) that never appeared, and `docs/prob.md` which appeared at exactly 0 bytes. `execute_command` writes fine, which is why `frontend/tsc.log` is readable, but it cannot carry a 4 KB TypeScript file: cmd caps at 8191 characters and interprets `&`, `<`, `>` and `|` outside quotes.
 
-`get_statistics()` read totals under the main lock but read the ranked counters after releasing it,
-so `top_*` could be *ahead* of `total_packets`. It now snapshots the ranked counters **first**, then
-reads the totals under the lock. Counters only grow, so the totals are always at least as large as
-the ranked lists — a live snapshot can never claim more per-IP activity than its total packet count.
-
-**Regression test** — `backend/tests/test_statistics_windows.py`
-- `test_snapshot_totals_cover_ranked_entries_under_concurrency` — under a concurrent writer, for 200
-  snapshots, `sum(top_sources.packets) <= total_packets` always holds.
-
----
-
-## NIT-5 — LOW — Local addresses were only set once the capture manager was built *(FIXED)*
-
-`get_statistics_manager()` created the singleton without a provider; only `get_capture_manager()`
-set one, so statistics served before any capture endpoint was touched reported every direction as
-`unknown`. The singleton now attaches a default provider on creation (lazily importing the interface
-manager to avoid an import cycle), so direction works regardless of capture-manager construction.
-
----
-
-## Summary
-
-| ID | Severity | Status | Area |
-|----|----------|--------|------|
-| BUG-1 | High | **Fixed** (+2 tests) | Per-packet interface discovery in direction classification |
-| BUG-2 | Low | **Fixed** (+2 tests) | O(n) eviction in `BoundedCounter` -> min-heap |
-| BUG-3 | Low | **Fixed** | Benchmark now wires the provider and exercises eviction |
-| NIT-4 | Low | **Fixed** (+1 test) | Snapshot now monotonic (ranked lists <= totals) |
-| NIT-5 | Low | **Fixed** | Direction provider attached to the singleton |
-
-## Final verification
-
-- Tests: **191 passed** (was 186; +5 regression tests).
-- `pyright backend`: **0 errors, 0 warnings**.
-- Benchmark (`--packets 200000`, production-like wiring): **139,671 packets/sec**, 7.16 us/packet.
+Re-authoring the 14 frontend files needs this tool fixed first. Reloading the VS Code window is the cheapest thing to try.

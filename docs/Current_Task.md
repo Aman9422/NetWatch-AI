@@ -1,1544 +1,1250 @@
-# M25 — Intelligent Log and Sequence Analysis
+# M26 — Investigation Persistence and Backend API
+## Implementation Specification — v0.0.26
 
-## Corrected Implementation Specification
-
-**Project:** NetWatch AI\
-**Baseline:** v0.0.24\
-**Target:** v0.0.25\
-**Previous milestone:** M24 — AI Security Analyst\
-**Next milestone:** M26 — AI Investigation Dashboard
-
-## 1. Objective
-
-Extend the M24 AI Security Analyst from single-alert analysis to bounded, chronological analysis of multiple persisted security records.
-
-M25 must allow an operator to select an alert and request an evidence-grounded analysis of the events associated with that alert.
-
-The system should help answer:
-
-1. What happened before and after the selected alert?
-2. Which persisted events are reliably associated with the same device?
-3. Were there related connections or anomaly evaluations?
-4. Did the sequence contain repeated or unusual activity?
-5. What patterns are supported by the available records?
-6. Which relationships are uncertain?
-7. What information is missing?
-8. What should the operator investigate next?
-
-**Core engineering principle:**
-
-The backend retrieves, relates, orders, and validates events. The LLM interprets the resulting bounded sequence. It must not independently retrieve records, invent events, establish unsupported relationships, or fabricate chronology.
+**Project:** NetWatch AI  
+**Target version:** v0.0.26  
+**Required baseline:** v0.0.25  
+**Milestone:** M26  
+**Scope:** Backend persistence, investigation lifecycle, REST APIs, saved AI analysis records, backend tests, and documentation.
 
 ---
 
-## 2. Mandatory Repository Inspection
+# 1. Objective
 
-Before implementation, inspect the actual v0.0.24 codebase.
+Implement the backend foundation for a persistent investigation management system in NetWatch AI.
+
+M26 must allow an operator to:
+
+1. Create an investigation from an existing alert.
+2. Create an investigation independently when appropriate.
+3. Retrieve and manage investigations.
+4. Associate relevant alerts, connections, anomaly evaluations, baseline windows, and devices with an investigation.
+5. Add, retrieve, edit, and delete investigation notes.
+6. Run existing M24 alert analysis and M25 sequence analysis for an investigation's associated alert.
+7. Persist successful AI analysis results for future retrieval.
+8. Retrieve previously saved analysis without invoking the LLM again.
+9. Maintain investigation history across application restarts.
+
+This milestone is strictly a backend milestone.
+
+**Do not implement the React investigation dashboard or analysis comparison in M26.**
+
+The implementation must reuse existing M24 and M25 functionality rather than creating another AI generation architecture.
+
+The LLM remains advisory-only. Investigations and saved analyses must never change packet capture, detections, alert severity, alert status, correlation, ML evaluations, baselines, or risk scoring.
+
+# 2. Mandatory Repository Inspection
+
+Before modifying code, inspect the actual repository.
+
+Do not assume that the documentation perfectly reflects the implementation.
 
 Inspect at minimum:
 
-### AI implementation
+### Backend architecture
+- `app/api/v1/`
+- `app/models/`
+- `app/repositories/`
+- `app/services/`
+- `app/database/`
+- `app/database/upgrade.py`
+- `app/database/init_db.py`
+- `app/core/settings.py` or the actual settings module
+- Existing API error-code definitions
+- Existing pagination utilities
+- Existing transaction and session-management conventions
 
-- `backend/app/ai/service.py`
-- Existing M24 analyst implementation.
-- `analyst/evidence_schemas.py`
-- `analyst/prompts.py`
-- `analyst/schemas.py`
-- Existing citation normalization and validation.
-- Existing `AiService.generate(prompt, *, json_mode=False)`.
-- Existing Ollama JSON mode.
-- Existing AI configuration and settings validation.
+### Existing AI implementation
+- M23 shared AI service and provider abstraction.
+- M24 `AlertAnalyst`, `AnalysisResult`, `AlertAnalysis`, `EvidenceSet`, and evidence-building implementation.
+- M25 `SequenceAnalyst`, `SequenceAnalysis`, `AiSequenceData`, event collector, and sequence evidence implementation.
+- `app/api/v1/ai.py`
+- `get_analyst` and `get_sequence_analyst` dependency factories.
+- Existing AI status and concurrency handling.
 
-### Data and persistence
+### Existing persistence conventions
+- Alert repository and model.
+- Connection repository and model.
+- Anomaly evaluation repository and model.
+- Baseline window repository and model.
+- Existing database upgrade functions.
+- Existing retention sweeper.
+- Existing database session factories.
 
-- `app/alerts/alert.py`
-- `app/alerts/timestamps.py`
-- Alert and alert-evidence models.
-- Connection models and repository.
-- Anomaly evaluation model and repository.
-- Baseline window and profile models.
-- Packet model and repository.
-- Detection history implementation.
-- Correlation registry implementation.
-- Database initialization and upgrade mechanisms.
-- Existing retention configuration and jobs.
+### Existing API and tests
+- API contract tests, particularly `test_api_contract.py`.
+- `COLLECTION_URLS`.
+- `EXPECTED_PREFIXES`.
+- `ErrorCode` definitions and distinctness tests.
+- Existing CRUD, pagination, error-response, and repository test patterns.
 
-### Frontend
+### Frontend inspection
 
-- `AlertDetailPanel.tsx`
-- `AiAnalystPanel.tsx`
-- `AiAnalysisView.tsx`
-- `useAiStatus`
-- Existing `useAction` patterns.
-- Existing API services and response types.
+Although frontend implementation is out of scope, inspect the existing API and frontend conventions sufficiently to design stable API contracts for M27.
 
-Do not begin implementation until the actual relationships, timestamp fields, retention behaviour, and query paths have been documented.
+Do not modify the frontend in M26 unless a backend-generated API contract or shared type requires a narrowly justified change. Explain any such change.
 
-Do not introduce a generic event abstraction that assumes all source types have identical fields.
+## Repository inspection report
 
----
+Before implementation, record:
 
-## 3. Confirmed Event Inventory
+- Actual project structure.
+- Existing database and migration mechanism.
+- Existing API conventions.
+- Actual M24 and M25 response structures.
+- Existing error-code and pagination conventions.
+- Existing settings conventions.
+- Any differences between this specification and the actual code.
 
-Use the following inventory as the starting point. Verify exact model names, columns, indexes, and repository methods against the checked-out code before implementation.
+Resolve discrepancies using repository evidence, not assumptions.
 
-| Source                       | Table / storage                   | Timestamp                 | Device relationship       | Retention                   | Persistence                        |
-| ---------------------------- | --------------------------------- | ------------------------- | ------------------------- | --------------------------- | ---------------------------------- |
-| Alerts                       | `alerts`                          | `created_at`              | Via `alert_evidence` JSON | No configured expiry        | Persistent                         |
-| Alert evidence               | `alert_evidence`                  | `created_at`              | JSON `device_id`          | Cascades with parent alert  | Persistent                         |
-| Connections                  | `connections`                     | `start_time`, `end_time`  | Device foreign keys       | No configured expiry        | Persistent                         |
-| Anomaly evaluations          | `anomaly_evaluations`             | `window_start`            | `device_key`              | 30 days                     | Persistent                         |
-| Baseline windows             | `baseline_windows`                | `window_start`            | `device_key`              | 7 days                      | Persistent                         |
-| Baseline profiles            | `baseline_profiles`               | `last_observed_at`        | `device_key`              | No configured expiry        | Persistent                         |
-| Packets                      | `packets`                         | `timestamp`, `created_at` | Device foreign key        | 30 days                     | Persistent                         |
-| Detection rules              | `detection_rules`                 | No event timestamp        | Rule metadata             | No configured expiry        | Persistent                         |
-| Findings                     | `FindingHistory` in-process deque | In-memory                 | Runtime-dependent         | 1000 entries                | Not persistent                     |
-| Correlation                  | `IncidentRegistry` in-memory      | Runtime-dependent         | Runtime-dependent         | 3600 seconds / 1024 entries | Not persistent                     |
-| Legacy behavioural baselines | `behavioral_baselines`            | Depends on schema         | Device foreign key        | Verify                      | Persistent but currently unwritten |
+# 3. Architecture and Data Model
 
-### 3.1 Supported M25 timeline event sources
+Create four new persistent tables.
 
-The M25 timeline must use these four event categories:
+1. `investigations`
+2. `investigation_links`
+3. `investigation_notes`
+4. `investigation_analyses`
 
-1. Alerts.
-2. Connections.
-3. ML anomaly evaluations.
-4. Behavioural baseline windows.
+Use the project's existing ORM, naming, timestamp, ID, and database conventions.
 
-These are the supported event sources for the M25 timeline.
+Do not introduce Alembic or another migration framework.
 
-Do not include the following as independent timeline events:
+Use the existing `create_all` mechanism and idempotent upgrade functions registered through `init_db.py`.
 
-- `FindingHistory` records.
-- `IncidentRegistry` records.
-- `alert_evidence` rows.
-- Detection rule metadata.
-- Legacy `behavioral_baselines` records that are not written by the current implementation.
-- Individual packet records.
+New tables should be created through the existing initialization mechanism. Upgrade functions must tolerate missing tables and repeated execution.
 
-Packets are persisted, but they are deliberately excluded from the M25 timeline because they are high-volume observations rather than the four selected investigation event categories. Do not silently introduce packet-level sequence analysis into this milestone.
+## 3.1 Investigations
 
-Detection rule metadata may be used as supporting alert context only when it can be retrieved reliably. It must not become a separate timeline event.
+The `investigations` table should contain the equivalent of:
 
-### 3.2 Volatile sources
+- Stable investigation ID.
+- Title.
+- Optional description.
+- Status.
+- Priority.
+- Optional primary alert ID.
+- Created timestamp.
+- Updated timestamp.
+- Nullable `archived_at` timestamp.
 
-Findings and correlation information must be reported as unavailable for historical sequence reconstruction.
+Requirements:
 
-Do not attempt to reconstruct historical findings or incidents from memory-only structures.
+- Use the repository's existing ID conventions.
+- Validate title and description lengths.
+- Validate priority against a defined set of supported values.
+- The primary alert must reference an existing alert.
+- An investigation may exist without a primary alert if the existing architecture supports that workflow.
+- Deleting or updating an associated alert must not silently corrupt investigation history.
+- Use appropriate foreign-key behavior and indexes.
 
-If live correlation information is available through an existing reliable runtime path, it may be reported as supplementary runtime context, clearly identified as volatile. It must never be presented as durable historical evidence.
+Do not introduce an arbitrary numeric confidence field.
 
-For historical analysis, correlation availability must accurately reflect that the registry does not survive restart.
+## 3.2 Investigation status lifecycle
 
-### 3.3 Alert evidence is not an event source
+Use exactly these four statuses:
 
-Alert evidence rows support an alert.
+- `open`
+- `in_progress`
+- `under_review`
+- `closed`
 
-They are attributes and provenance associated with one alert record, not independent timeline events.
+Archival is represented separately by nullable `archived_at`. Do not add `archived` as a fifth status.
 
-Repeated observations folded into one alert must remain one alert timeline event.
+Implement:
 
-Never turn multiple `alert_evidence` rows belonging to the same alert into multiple timeline entries.
+`app/investigations/status.py`
 
----
+Follow the established patterns in:
 
-## 4. Device Identity Recovery
-
-This is a critical implementation requirement.
-
-The runtime `Alert` model exposes `source_device_id` and `destination_device_id`, but `Alert.from_record()` does not populate them.
-
-Do not rely on these fields for historical device relationships.
-
-### 4.1 Required recovery path
-
-Recover device identity from the selected alert's `alert_evidence` rows where the evidence type is `device`.
-
-The evidence JSON contains:
-
-- `device_id`
-- `role`
-- `ip_address`
-
-The `device_id` uses the M8 identity format, such as:
-
-- `mac:aa:bb:...`
-- `ip:...`
-
-Preserve the existing MAC-first identity behaviour.
-
-Do not derive a MAC identity from an IP address.
-
-Do not treat an IP address as proof of a physical device identity.
-
-### 4.2 Anomaly and baseline joins
-
-`anomaly_evaluations` and `baseline_windows` do not store IP addresses, ports, or peer information.
-
-They store `device_key` and their metric data.
-
-The reliable cross-source join is:
-
-```
-alerts
-  |
-  v
-alert_evidence
-  |
-  v
-device_id
-  |
-  v
-M8 device identity / device_key
-  |
-  +----------------------+
-  |                      |
-  v                      v
-anomaly_evaluations   baseline_windows
-device_key            device_key
-```
-
-Use this join to retrieve anomaly evaluations and baseline windows associated with the selected alert's reliably recovered device identity.
-
-Do not use IP matching to associate anomaly or baseline records.
-
-If the device evidence is missing, invalid, or ambiguous, return `identity_unavailable` for the affected source.
-
-Do not infer a device key.
-
-### 4.3 Connection relationships
-
-Connection records have device foreign keys.
-
-Inspect the actual device model and identity mapping before using those foreign keys to associate connections with the anchor alert.
-
-Only use a connection relationship when the device association can be established through a verified mapping.
-
-### 4.4 Connection ID limitations
-
-There is no `alerts.connection_id` column.
-
-`Alert.from_record()` recovers a connection identifier from `correlation_key` component index 5.
-
-However, the normal production M10 finding path writes `-` for this component because it does not supply a connection ID.
-
-Therefore:
-
-- Keep connection-ID relationship support where an actual identifier exists.
-- Expect it to be unavailable for most production alerts.
-- Never fabricate a connection identifier.
-- Never make connection-ID matching a required path for sequence analysis.
-
----
-
-## 5. Event-Specific Relationship Classification
-
-Do not implement a uniform IP-based relationship function for every event type.
-
-Relationship rules must be specific to the source type.
-
-| Event type         | Permitted relationship basis                                                      |
-| ------------------ | --------------------------------------------------------------------------------- |
-| Alert              | Anchor alert; recovered device identity; reliable shared identifiers              |
-| Connection         | Verified device foreign-key mapping; explicit connection ID if actually available |
-| Anomaly evaluation | Exact `device_key` match                                                          |
-| Baseline window    | Exact `device_key` match                                                          |
-
-Anomaly and baseline records must not be assigned source IPs, destination IPs, ports, peers, or connection identifiers.
-
-Those fields do not exist in their stored records.
-
-### Relationship classifications
-
-Use a documented vocabulary:
-
-- `direct`: explicit persisted relationship to the anchor.
-- `strong`: verified identity-based relationship.
-- `contextual`: included as context but not proven to belong to the same device or connection.
-- `unknown`: relationship cannot be established.
-
-Where a source's availability cannot be established, use the existing source availability vocabulary instead of inventing a relationship.
-
-Every event must include its relationship basis.
-
-For example:
-
-```
-{
-  "event_id": "anomaly:12",
-  "event_type": "anomaly",
-  "relationship": {
-    "type": "device",
-    "basis": "exact_device_key_match",
-    "strength": "strong"
-  }
-}
-```
-
-Illustrative structure only. Adapt it to existing schema conventions.
-
-Temporal proximity alone must never establish a direct or strong relationship.
-
----
-
-## 6. Time Semantics and Chronological Ordering
-
-All timestamps in the current SQLite-backed system are naive UTC after persistence.
-
-SQLite drops the timezone offset.
-
-`mixins.utcnow()` being timezone-aware before persistence does not mean the retrieved database timestamp retains that offset.
-
-### 6.1 Timestamp rules
-
-Use the correct timestamp for each source.
-
-| Source              | Timestamp                   | Meaning                                                     |
-| ------------------- | --------------------------- | ----------------------------------------------------------- |
-| Alerts              | `alerts.created_at`         | Observation time                                            |
-| Alert evidence      | `alert_evidence.created_at` | Evidence row write time; not a timeline event               |
-| Connections         | `start_time` / `end_time`   | Connection lifetime                                         |
-| Anomaly evaluations | `window_start`              | Anomaly observation window                                  |
-| Baseline windows    | `window_start`              | Behavioural observation window                              |
-| Baseline profiles   | `last_observed_at`          | Profile observation metadata; not a separate timeline event |
-
-Do not conflate observation timestamps with database write timestamps.
-
-For M25:
-
-- Treat persisted naive timestamps as UTC.
-- Normalize comparisons consistently.
-- Render API timestamps as ISO-8601 with `+00:00`.
-- Do not claim that the original timezone offset is available.
-- Clock-offset differences between sources are unmeasurable from the current stored data.
-
-Do not invent precision that the database does not provide.
-
-### 6.2 Ordering requirements
-
-- Sort using the source's correct event timestamp.
-- Use stable event identifiers as tie-breakers.
-- Normalize all comparison values consistently.
-- Handle missing timestamps explicitly.
-- Handle invalid timestamps explicitly.
-- Preserve the source event type and original timestamp value where appropriate.
-- Report ordering limitations.
-
-Events without reliable timestamps must not be silently assigned an artificial time.
-
-Either exclude them from the ordered timeline and report them separately, or return them in a clearly identified undated evidence section.
-
-### 6.3 Connection intervals
-
-Connections have a start and end time.
-
-A connection may begin before the investigation window and remain active during it.
-
-Do not use the existing `ConnectionRepository.list()` filter of:
-
-```
-start_time >= since
-```
-
-for sequence-window retrieval.
-
-That filter misses connections that started before the window but overlapped it.
-
-Use interval overlap logic equivalent to:
-
-```
-start_time <= :window_end
-AND (end_time IS NULL OR end_time >= :window_start)
-```
-
-Respect the actual database and repository conventions.
-
-Represent a connection as an interval event.
-
-Do not pretend that its start and end are two independent connections.
-
-For timeline presentation, use the connection start as its primary ordering timestamp and expose its end time separately.
-
-### 6.4 Duplicate handling
-
-Alert deduplication may fold repeated observations into a single alert row while appending additional `alert_evidence` rows.
-
-Only the alert row is a timeline event.
-
-Its evidence rows are supporting attributes, never separate timeline events.
-
-For all other event types, use stable persisted record identifiers for deduplication.
-
-Do not merge distinct records simply because their descriptions or timestamps are similar.
-
----
-
-## 7. Retention and Query Design
-
-Respect actual source retention.
-
-| Source              | Retention                           |
-| ------------------- | ----------------------------------- |
-| Alerts              | No configured expiry                |
-| Connections         | No configured expiry                |
-| Anomaly evaluations | 30 days                             |
-| Baseline windows    | 7 days                              |
-| Packets             | 30 days; excluded from M25 timeline |
-
-A ten-day investigation window can contain alerts and anomaly evaluations but no baseline windows for its oldest three days.
-
-That is a retention gap, not proof that the device had no baseline activity.
-
-Report the availability of each source separately.
-
-### 7.1 Bounded queries
+- `app/alerts/status.py`
+- `app/correlation/status.py`
 
 Use:
 
-- A configurable default look-back period.
-- A configurable default look-forward period.
-- A maximum investigation window.
-- A maximum number of events.
-- A maximum sequence evidence size.
-- Bounded database retrieval.
+- Module-level `VALID_TRANSITIONS`.
+- `validate_transition`.
+- `InvalidTransition`.
+- Explicit unit tests for allowed and rejected transitions.
 
-Choose defaults after inspecting current retention and realistic event volumes.
+Initial transition path:
 
-Do not query the entire database.
-
-### 7.2 Anomaly query performance
-
-`anomaly_evaluations` does not have a standalone index on `window_start`.
-
-For sequence retrieval:
-
-1. Recover the device key.
-2. Filter by the exact `device_key`.
-3. Apply the time-window filter.
-4. Use the existing composite index where its column order supports the query.
-
-If a required query cannot use an appropriate index, measure it and consider an additive index through the existing database upgrade mechanism.
-
-Do not add an index without documenting its query benefit and migration behaviour.
-
-### 7.3 Source-specific retrieval failures
-
-Use the existing availability vocabulary:
-
-- `available`
-- `empty`
-- `not_found`
-- `unavailable`
-- `identity_unavailable`
-- `failed`
-
-Do not describe a failed query as an empty source.
-
-Do not describe unavailable historical data as no activity.
-
----
-
-## 8. Sequence Completeness and Truncation
-
-Construct completeness metadata from actual retrieval results.
-
-Include:
-
-- Investigation window.
-- Number of records retrieved.
-- Number of records included.
-- Number of records omitted.
-- Number of undated records.
-- Source availability.
-- Retention limitations.
-- Relationship limitations.
-- Truncation status.
-- Truncated event categories.
-
-Example:
-
-```
-{
-  "window_start": "2026-11-28T08:00:00+00:00",
-  "window_end": "2026-11-28T09:00:00+00:00",
-  "events_total": 18,
-  "events_included": 12,
-  "events_truncated": true,
-  "undated_events": 1,
-  "sources": {
-    "alerts": "available",
-    "connections": "available",
-    "anomalies": "empty",
-    "baselines": "available"
-  }
-}
+```text
+open
+  |
+  v
+in_progress
+  |
+  v
+under_review
+  |
+  v
+closed
 ```
 
-Illustrative values only.
+Do not permit arbitrary status assignment through a generic update endpoint.
 
-### Truncation rules
+Use explicit transition actions and validate every transition.
 
-- Preserve the anchor alert.
-- Prefer direct and strong relationships over contextual records.
-- Apply deterministic selection.
-- Preserve chronological coverage where possible.
-- Avoid selecting only the newest records.
-- Disclose omitted categories and counts.
-- Never describe a truncated sequence as a complete history.
+Do not implement reopening of closed or archived investigations in M26. This is an intentional lifecycle decision, not an unfinished optional feature.
 
-If required evidence cannot fit the minimum prompt budget, fail safely rather than submitting an empty or misleading sequence.
+### Archival
 
----
+- Keep `archived_at` nullable.
+- Archiving must be an explicit operator action.
+- Only allow archiving a closed investigation.
+- Do not create an `archived` status.
+- Do not implement unarchiving or reopening.
+- Archived investigations remain retrievable through an explicitly supported query/filter.
+- Archiving must not delete notes, links, or analyses.
 
-## 9. Sequence Evidence Schema
+If the repository's conventions suggest a different explicit archive operation, document the reason before implementation.
 
-Create a dedicated Pydantic schema.
+## 3.3 Investigation links
 
-Reuse M24 conventions where possible, but do not force sequence evidence into the single-alert schema.
+The `investigation_links` table associates an investigation with existing NetWatch AI records.
 
-Logical structure:
+Support only link types backed by actual persistent records:
 
-```
-SequenceEvidence
-  anchor_alert
-  window
-  events[]
-  relationship_metadata
-  source_availability
-  completeness
-  ordering_metadata
-  truncation_metadata
-```
+- `alert`
+- `connection`
+- `anomaly_evaluation`
+- `baseline_window`
+- `device`, only if a stable persistent device identifier exists and can be verified in the repository.
 
-Each timeline event should have:
+Every link should contain:
 
-- Stable evidence reference.
-- Event type.
-- Correct source timestamp.
-- Primary ordering timestamp.
-- Relevant source identifier.
-- Available device identity.
-- Available connection identity.
-- Event-specific fields.
-- Relationship type.
-- Relationship basis.
+- Link ID.
+- Investigation ID.
+- Link type.
+- Referenced record ID or stable key.
 - Relationship strength.
+- Optional operator description.
+- Creation timestamp.
 
-Do not include nonexistent fields.
+Reuse the established relationship vocabulary:
 
-In particular, anomaly and baseline records must not contain invented network addresses or ports.
+- `direct`
+- `strong`
+- `contextual`
+- `unknown`
 
-Keep evidence bounded and exclude raw packet payloads, secrets, and credentials.
+Do not invent relationship strength or automatically promote contextual relationships to direct relationships.
 
----
+### Important data-integrity restrictions
 
-## 10. Prompt and Context Budget
+**Investigations link to alerts, not incidents.**
 
-Create a dedicated sequence-analysis prompt builder.
+`CorrelatedIncident` belongs to the in-memory `IncidentRegistry`. It is bounded and lost on application restart. A persistent foreign key or durable incident link would be misleading.
 
-Reuse M24's:
+Do not create an incident link type.
 
-- Trusted system instruction boundary.
-- `<<<BEGIN_UNTRUSTED_EVIDENCE>>>` boundary.
-- Section-priority truncation approach.
-- Disclosed dropped-section metadata.
-- Narrow citation normalization.
-- JSON generation mode.
-- Existing `AiService.generate()` path.
+**Do not use IP-to-MAC inference.**
 
-Do not duplicate the Ollama HTTP client or add another semaphore.
+Reuse M25 identity-resolution conventions. Do not infer a MAC identity from an IP address.
 
-### 10.1 Configuration changes
+Only associate records when their identity or relationship can be verified using the existing data model.
 
-The existing M24 configuration is insufficient for a larger structured sequence response.
+### Duplicate links
 
-Update the settings with these target values:
+Prevent accidental duplicate links to the same record within one investigation.
 
-| Setting                 | M24  | M25 target |
-| ----------------------- | ---- | ---------- |
-| `llm_num_ctx`           | 4096 | 8192       |
-| `llm_max_output_tokens` | 1024 | 2048       |
-| `llm_max_prompt_chars`  | 8000 | 8000       |
+Use an appropriate unique constraint or equivalent repository-level protection.
 
-Preserve all existing hard ceilings and configuration validation.
+Return a meaningful conflict response for duplicate links.
 
-The validator must continue to enforce:
+## 3.4 Investigation notes
 
-```
-output_tokens < num_ctx
-```
+The `investigation_notes` table should contain:
 
-Add a separate constant:
+- Note ID.
+- Investigation ID.
+- Note content.
+- Created timestamp.
+- Updated timestamp.
 
-```
-SEQUENCE_EVIDENCE_MAX_CHARS
-```
+There is currently no authentication system.
 
-Do not reuse the M24 `ANALYST_EVIDENCE_MAX_CHARS` limit of 5000.
+Therefore:
 
-Choose the sequence evidence limit through measured prompt size and the overall prompt ceiling.
+- Do not invent user identities.
+- Do not add fake author IDs.
+- Add author information only if a real authenticated identity mechanism is discovered and already supported.
+- Validate note length using configuration.
+- Reject empty or whitespace-only notes.
+- Preserve note creation and update timestamps.
 
-Keep the total prompt within the configured `llm_max_prompt_chars`.
+## 3.5 Investigation analyses
 
-The 8192 context setting provides additional room for generation; it does not authorize sending an unbounded prompt.
+The `investigation_analyses` table stores successful M24 and M25 analysis results.
 
-Measure actual prompt size and generation duration using representative sequences.
+Suggested fields:
 
-### 10.2 Event budgeting
+- Analysis ID.
+- Investigation ID.
+- Analysis type (`alert` or `sequence`).
+- Associated alert ID.
+- Model name.
+- Generated timestamp.
+- Persisted result payload.
+- Snapshot version.
+- Creation timestamp.
 
-The 5000-character M24 evidence budget is not sufficient for the sequence use case.
+Use a JSON-compatible representation consistent with the existing database implementation.
 
-At approximately 150–250 characters per event, 5000 characters holds roughly 20–30 compact records, with fewer when event metadata is extensive.
+The saved result must contain the information needed to reproduce what the operator saw and what evidence was supplied to the model.
 
-Do not promise 24 events or another fixed count without measuring the serialized evidence.
+### Critical rule: do not invent a second evidence snapshot mechanism
 
-Calculate event inclusion from actual serialized size.
+Persist the existing M24/M25 response data and its evidence/event information.
 
-Keep the anchor alert and the most important relationship evidence.
+Use a versioned snapshot representation, for example:
 
-Disclose omitted events.
+`snapshot_version = 1`
 
-### 10.3 Prompt injection protection
+Do not independently rebuild evidence from the database during persistence.
 
-All event fields are untrusted.
+Do not replace old evidence with newly retrieved records when an operator opens a saved analysis.
 
-This includes:
+Do not silently remove unavailable or expired evidence from a saved result.
 
-- Hostnames.
-- DNS names.
-- URLs.
-- Device labels.
-- Alert descriptions.
-- Rule descriptions.
-- Other telemetry-derived strings.
+# 4. Required M24 Integration Change
 
-The model must be instructed that:
+The repository review identified an important limitation in M24.
 
-- The backend selected the sequence.
-- Event ordering is backend-generated.
-- Relationship classifications are backend-generated.
-- It must not invent additional events.
-- It must not create timestamps.
-- It must not infer unsupported relationships.
-- It must not interpret missing evidence as inactivity.
-- It must not claim causality from temporal proximity.
-- It must not turn a hypothesis into a confirmed attack.
+M25 already exposes `AiSequenceData.events`, which contains the bounded event list supplied to the model.
 
-Test injection attempts across multiple events, not just the anchor alert.
+M24 does not currently expose the full `EvidenceSet` supplied to the model through `AiAnalysisData` or `AnalysisResult`.
 
----
+M26 must make a small, explicitly scoped M24 change.
 
-## 11. Structured Sequence Analysis Schema
+## Requirements
 
-Create a dedicated structured response schema.
+1. Extend `AnalysisResult` to expose the actual `EvidenceSet` or its rendered evidence records.
+2. Preserve the exact evidence that was supplied to the model.
+3. Include the existing evidence completeness and dropped-section information.
+4. Ensure the result carries `generated_at`.
+5. Move timestamp ownership into the analysis result rather than generating it independently in the API route.
+6. Preserve existing M24 response semantics.
+7. Keep any public response-contract change additive and backwards-compatible wherever possible.
+8. Do not rebuild the evidence independently during persistence.
 
-Do not rely on free-text sections for claims that must be validated against event references.
+The saved M24 result must preserve:
 
-### Required response sections
+- The structured `AlertAnalysis`.
+- The actual supplied evidence records.
+- Evidence completeness metadata.
+- Dropped sections.
+- Model information.
+- Generated timestamp.
+- Snapshot version.
 
-#### A. Executive summary
+The implementation must clearly distinguish:
 
-A concise summary of the sequence and its evidence limitations.
+- Evidence supplied to the model.
+- Evidence cited by the model.
+- Evidence that was unavailable or omitted.
 
-#### B. Structured timeline
+These are not interchangeable.
 
-This section must be a structured list, not a free-text chronological paragraph.
+Add tests proving that the persisted M24 snapshot contains the evidence supplied to the model, not merely the evidence the model chose to cite.
 
-Use a schema equivalent to:
+## M25 integration
 
-```
-{
-  "timeline": [
-    {
-      "event_id": "alert:12",
-      "statement": "The alert was recorded after the observed connection activity."
-    },
-    {
-      "event_id": "anomaly:8",
-      "statement": "An anomaly evaluation was recorded for the same device."
-    }
-  ]
-}
-```
+Reuse the existing M25 response structure.
 
-Every `event_id` must resolve against the exact supplied sequence reference set.
+Persist the actual `AiSequenceData.events` and relevant metadata, including:
 
-Do not accept a timeline statement without an event identifier.
-
-Do not allow the model to invent a timestamp in place of the backend timestamp.
-
-The backend owns chronological ordering. The model may explain the significance of the ordered records, but cannot reorder them.
-
-The frontend must render timeline order from the backend sequence, not from model-generated ordering.
-
-#### C. Key observations
-
-Use structured observations.
-
-Each observation must include:
-
-- Statement.
-- Supporting event references.
-
-Reuse the M24 `verified_evidence` validation approach where appropriate.
-
-#### D. Relationship analysis
-
-Explain the relationships between events.
-
-Each relationship claim must reference its supporting events and preserve the backend-supplied relationship basis.
-
-#### E. Possible behavioural patterns
-
-Describe possible patterns only where the sequence supports them.
-
-Examples:
-
-- Repeated connection attempts.
-- Repeated alerts involving the same device.
-- Unusual changes in observed connection behaviour.
-- Anomaly evaluations across multiple baseline windows.
-- Unusual port activity where the connection records actually support it.
-
-All interpretations must remain hypotheses unless independently established by the source records.
-
-#### F. Changes and anomalies
-
-Use only available anomaly and baseline evidence.
-
-Do not invent baseline comparisons.
-
-#### G. Unknowns and evidence gaps
-
-Explain missing timestamps, retention gaps, unavailable sources, identity limitations, and truncation.
-
-#### H. Recommended investigation steps
-
-Provide read-only recommendations supported by existing application capabilities.
-
-#### I. Assessment limitations
-
-Explain what the sequence does and does not establish.
-
-#### J. Confidence basis
-
-Use qualitative language only.
-
-Do not return numeric confidence percentages.
-
-Base the explanation on:
-
-- Evidence completeness.
-- Relationship strength.
-- Timestamp quality.
+- Event IDs.
+- Event statements.
+- Event timestamps.
+- Relationship information.
+- Device identity and basis.
 - Source availability.
-- Event coverage.
-- Truncation.
-
-### 11.1 Output length
-
-M24's per-section 2000-character cap and 20-observation cap must not be applied blindly to a ten-section sequence response.
-
-Design sequence-specific bounded schemas.
-
-Ensure:
-
-- Structured timeline has a defined event cap.
-- Observations have a defined count and character cap.
-- Relationship claims have a defined count and character cap.
-- All text fields have bounded lengths.
-- Total response size remains bounded.
-- Output token budget is sufficient for the selected schema.
-
-Use the updated 2048-token output limit, but do not assume every model will reliably produce the maximum structured response.
-
-If the model output is incomplete or exceeds limits, reject it safely.
-
----
-
-## 12. Event Reference Validation
-
-Reuse M24's `_canonical_reference` behaviour.
-
-Keep the same narrow normalization rules:
-
-- One permitted wrapper pair.
-- Permitted trailing punctuation.
-- No broad normalization that accepts arbitrary text surrounding an identifier.
-
-Create the supplied event reference set from the backend-generated sequence.
-
-Validate every structured reference in:
-
-- Timeline entries.
-- Key observations.
-- Relationship analysis.
-- Possible behavioural patterns.
-- Changes and anomalies.
-- Recommended investigation claims where they assert a specific event.
-
-Reject references to:
-
-- Unknown alerts.
-- Unsupplied anomaly evaluations.
-- Unsupplied baseline windows.
-- Unsupplied connections.
-- Fabricated device identifiers.
-- Records outside the supplied sequence.
-
-A valid JSON response is not necessarily a valid evidence-grounded response.
-
-Schema validation and reference validation are mandatory.
-
-The structured timeline must be independently validated. Do not attempt to validate a free-text paragraph by searching for identifiers.
-
----
-
-## 13. Backend Implementation
-
-Extend the existing analyst implementation without duplicating M23/M24 infrastructure.
-
-Suggested logical components, adapted to the actual repository:
-
-```
-app/
-  ai/
-    analyst/
-      evidence.py
-      evidence_schemas.py
-      prompts.py
-      schemas.py
-      service.py
-      sequence/
-        __init__.py
-        collector.py
-        relationships.py
-        ordering.py
-        prompts.py
-        schemas.py
-        service.py
-```
-
-### Sequence collector
-
-Responsibilities:
-
-- Retrieve the anchor alert.
-- Recover device identity from `alert_evidence`.
-- Retrieve bounded alert records.
-- Retrieve overlapping connections.
-- Retrieve anomaly evaluations by exact `device_key`.
-- Retrieve baseline windows by exact `device_key`.
-- Track source availability.
-- Apply retention awareness.
-- Enforce retrieval limits.
-
-### Relationship service
-
-Responsibilities:
-
-- Establish event-specific relationships.
-- Use verified identifiers only.
-- Preserve relationship provenance.
-- Distinguish direct, strong, contextual, and unknown relationships.
-- Never use IP matching for anomaly or baseline events.
-
-### Ordering service
-
-Responsibilities:
-
-- Apply correct source timestamp semantics.
-- Normalize naive UTC consistently.
-- Sort deterministically.
-- Handle missing and invalid timestamps.
-- Represent connection intervals correctly.
-- Avoid converting evidence rows into timeline events.
-
-### Sequence evidence service
-
-Responsibilities:
-
-- Build normalized event objects.
-- Apply deterministic truncation.
-- Calculate completeness metadata.
-- Construct the supplied reference set.
-- Validate sequence evidence before generation.
-
-### Sequence analyst service
-
-Responsibilities:
-
-- Build the trusted/untrusted prompt.
-- Enforce the sequence evidence limit.
-- Reuse `AiService.generate(..., json_mode=True)`.
-- Reuse existing concurrency and timeout handling.
-- Validate the output schema.
-- Validate every event reference.
-- Return a structured result.
-
-Do not introduce another LLM client, semaphore, or provider implementation.
-
----
-
-## 14. API Design
-
-Add a sibling endpoint:
-
-```
-POST /api/v1/ai/alerts/{alert_id}/analyze-sequence
-```
-
-Place it in the existing AI API router.
-
-### Request
-
-The selected alert ID is the anchor.
-
-Do not accept:
-
-- Client-provided event arrays.
-- Arbitrary evidence.
-- Database query expressions.
-- Client-controlled device identities.
-- Model names.
-- Ollama URLs.
-- System prompts.
-- Shell commands.
-- Tool execution instructions.
-
-Use server-side time-window and evidence limits.
-
-### Response
-
-Return:
-
-- Anchor alert ID.
-- Sequence window.
-- Backend-ordered event list.
-- Event references.
-- Relationship metadata.
-- Source availability.
-- Completeness metadata.
+- Completeness information.
 - Truncation metadata.
-- Structured AI analysis.
-- Model identifier.
-- Generation duration.
-- Output token count.
-- Completion reason.
-- Fixed advisory disclaimer.
+- Dropped event information.
+- Window information.
+- Generated timestamp.
+- Model information.
 
-The backend timeline order is authoritative.
+Do not invoke a second event collector to create a separate snapshot.
 
-### Error handling
+# 5. Critical SQLite Transaction-Safety Requirement
 
-Reuse M24's `_to_api_error` only for actual AI generation failures.
+This is a release-blocking requirement.
 
-Existing AI failure reasons are:
+M24/M25 generation can take approximately 20 seconds or longer.
 
-- `disabled`
-- `busy`
-- `invalid_prompt`
-- `model_missing`
-- `timeout`
-- `provider_error`
-- `invalid_response`
+The application uses SQLite for packet persistence, connection updates, baselines, anomaly evaluations, alerts, and retention operations.
 
-Do not add sequence construction failures to this AI failure vocabulary.
+**Never hold a database session or write transaction open during LLM generation.**
 
-A missing or unusable anchor timestamp is a sequence validation problem, not an LLM failure.
+Required execution sequence:
 
-Handle it directly in the route or sequence service with an appropriate 400 or 422 response.
+1. Validate the investigation and associated alert.
+2. Load the minimum required investigation context.
+3. Close any database session used for validation or lookup.
+4. Invoke the existing M24 or M25 analysis service outside any database transaction.
+5. Wait for generation to finish.
+6. If generation succeeds, open a new short-lived database session.
+7. Insert the completed analysis record.
+8. Commit.
+9. Close the session.
 
-Suggested mapping:
+The LLM generation call must not be wrapped inside a transaction that remains open for the duration of generation.
 
-| Situation                                  | Expected response                                                                                |
-| ------------------------------------------ | ------------------------------------------------------------------------------------------------ |
-| Alert not found                            | 404                                                                                              |
-| Invalid alert ID                           | Existing validation response                                                                     |
-| Missing or invalid anchor timestamp        | 422                                                                                              |
-| No usable related events                   | Controlled insufficient-evidence response                                                        |
-| AI disabled                                | Existing AI error mapping                                                                        |
-| Ollama unavailable                         | Existing AI error mapping                                                                        |
-| Model missing                              | Existing AI error mapping                                                                        |
-| Generation timeout                         | Existing AI error mapping                                                                        |
-| Generation slot busy                       | 409                                                                                              |
-| Invalid JSON or schema                     | Existing invalid-response handling                                                               |
-| Invalid event reference                    | Existing invalid-response handling                                                               |
-| Prompt budget cannot fit required evidence | 400 or 422                                                                                       |
-| Source retrieval failure                   | Explicit availability result or controlled failure if the minimum evidence cannot be established |
+The existing AI services may open their own short-lived sessions internally. Reuse their existing session-management behavior.
 
-Preserve M23 and M24 endpoint behaviour.
+Do not modify `AiService`, its `BoundedSemaphore`, or its provider concurrency design to implement M26.
 
-Do not change the existing single-alert endpoint.
+### Persistence failure
 
----
+If AI generation succeeds but persistence fails:
 
-## 15. Frontend Integration
+- Return an explicit persistence error.
+- Do not claim that the analysis was saved.
+- Do not silently discard the distinction between generation success and persistence success.
+- Do not corrupt or overwrite previously saved analyses.
+- Ensure the transaction is rolled back safely.
+- Log only safe operational metadata, not prompts or raw model responses.
 
-Extend the existing alert detail interface.
+Test this failure path.
 
-Reuse:
+# 6. Retention Policy and Resource Limits
 
-- `useAiStatus`
-- `useAction`
-- Existing AI service conventions
-- Existing response and error types
-- Existing alert detail components
+The repository has an established bounded-retention principle for long-lived collections.
 
-Add an operator-triggered action:
+M26 must explicitly document its retention decision.
 
-**Analyze Event Sequence**
+For this milestone, use the following policy:
 
-Place it alongside the M24 single-alert analysis capability.
+**Investigation records are operator-authored records and are not automatically deleted by the retention sweeper.**
 
-`useAction` already prevents re-entry. Preserve this behaviour rather than implementing a duplicate request-locking mechanism.
+This is a deliberate policy similar to the existing persistent alert-history approach.
 
-### Display requirements
+Consequences:
 
-Show:
+- Investigations are retained until an explicit future operator deletion capability is designed.
+- Notes remain with their investigation.
+- Links remain with their investigation.
+- Saved analyses remain with their investigation.
+- Archiving does not delete data.
+- No automatic deletion of investigations or saved analyses is introduced in M26.
 
-1. Executive Summary.
-2. Backend-ordered Timeline.
-3. Key Observations.
-4. Relationship Analysis.
-5. Possible Behavioural Patterns.
-6. Changes and Anomalies.
-7. Unknowns and Evidence Gaps.
-8. Recommended Investigation Steps.
-9. Evidence Completeness.
-10. Assessment Limitations.
+Document this decision in the M26 design document and the relevant retention documentation.
 
-### Timeline rendering
+Do not silently add a cleanup job.
 
-Render the event list in backend-supplied order.
+## Required settings
 
-Each entry should display:
+Add settings following existing naming and validation conventions:
 
-- Event timestamp.
-- Event type.
-- Event reference.
-- Event-specific summary.
-- Relationship strength.
-- Relationship basis.
+```text
+investigation_default_page_size
+investigation_max_page_size
+investigation_note_max_chars
+investigation_max_links
+investigation_snapshot_max_chars
+```
 
-Clearly distinguish:
+Requirements:
 
-- Directly linked events.
-- Strongly related events.
-- Contextual events.
-- Unknown relationships.
-- Verified observations.
-- AI-generated hypotheses.
+- Defaults must be reasonable for local deployment.
+- Maximum page size must be enforced.
+- Note length must be validated before persistence.
+- Link count must be enforced per investigation.
+- Snapshot size must be checked before persistence.
+- Invalid configuration must fail through the existing settings-validation mechanism.
 
-Do not display AI hypotheses as confirmed alerts.
+Do not invent a second pagination implementation. Reuse the existing pagination utilities.
 
-### Availability and errors
+### Snapshot size behavior
 
-Reuse the four existing AI states:
+The persisted snapshot must be bounded.
 
-- `disabled`
-- `unreachable`
-- `model_missing`
-- `ready`
+If a complete snapshot exceeds the configured limit:
 
-Do not introduce another AI health state.
+- Do not silently truncate it.
+- Do not save an incomplete snapshot while presenting it as complete.
+- Return a clear persistence or validation error.
+- Preserve the fact that generation succeeded but persistence did not.
 
-Display:
+The default should be selected after examining actual M24/M25 payload sizes and the repository's local resource constraints.
 
-- Loading.
-- Successful analysis.
-- Insufficient sequence evidence.
-- Missing timestamps.
-- Incomplete source coverage.
-- Truncated sequence.
-- Busy generation slot.
-- Runtime unavailable.
-- Invalid analysis.
+# 7. API Design
 
-The frontend must never change detection, alert, correlation, or risk data.
+Follow existing API naming, dependency injection, response envelopes, pagination, and error conventions.
 
-Do not implement the M26 investigation dashboard.
+Do not introduce a generic PATCH-based mutation pattern. Existing API mutations use explicit POST actions.
 
----
+The following are conceptual API requirements. Adjust exact route details to match actual repository conventions, documenting any changes.
 
-## 16. Privacy and Security
+## 7.1 Investigation collection
 
-Maintain the local-first architecture.
+```text
+POST /api/v1/investigations
+GET  /api/v1/investigations
+```
 
-Mandatory requirements:
+Creation should support:
 
-- Existing local Ollama runtime only.
-- No cloud inference.
+- Title.
+- Optional description.
+- Optional priority.
+- Optional primary alert ID.
+
+Allow explicit creation from an existing alert.
+
+Do not automatically create an investigation for every alert.
+
+Allow multiple investigations to reference the same alert. Re-investigation is a legitimate workflow.
+
+Do not impose a partial unique index limiting an alert to one investigation.
+
+The API may return an informational indication that another investigation already references the same alert, but must not block creation.
+
+List requirements:
+
+- Pagination.
+- Status filtering.
+- Priority filtering.
+- Archived/non-archived filtering.
+- Optional primary-alert filtering.
+- Stable ordering.
+- Bounded page size.
+
+## 7.2 Investigation detail and updates
+
+```text
+GET  /api/v1/investigations/{investigation_id}
+POST /api/v1/investigations/{investigation_id}/update
+```
+
+The update action may modify:
+
+- Title.
+- Description.
+- Priority.
+- Primary alert, subject to validation.
+
+It must not accept an arbitrary status string.
+
+Validate all fields and preserve timestamps.
+
+## 7.3 Explicit lifecycle actions
+
+```text
+POST /api/v1/investigations/{investigation_id}/start
+POST /api/v1/investigations/{investigation_id}/submit-for-review
+POST /api/v1/investigations/{investigation_id}/close
+POST /api/v1/investigations/{investigation_id}/archive
+```
+
+Each action must:
+
+- Load the current status.
+- Validate the transition.
+- Apply the transition atomically.
+- Update timestamps.
+- Return a meaningful error for invalid transitions.
+
+Archiving must only be permitted for a closed investigation.
+
+Do not implement reopening.
+
+## 7.4 Investigation links
+
+```text
+POST   /api/v1/investigations/{investigation_id}/links
+GET    /api/v1/investigations/{investigation_id}/links
+DELETE /api/v1/investigations/{investigation_id}/links/{link_id}
+```
+
+Validate:
+
+- Investigation exists.
+- Referenced record exists.
+- Link type is supported.
+- Relationship strength is valid.
+- Duplicate link does not exist.
+- Per-investigation link cap is not exceeded.
+
+Never accept incident links.
+
+## 7.5 Investigation notes
+
+```text
+POST   /api/v1/investigations/{investigation_id}/notes
+GET    /api/v1/investigations/{investigation_id}/notes
+POST   /api/v1/investigations/{investigation_id}/notes/{note_id}/update
+DELETE /api/v1/investigations/{investigation_id}/notes/{note_id}
+```
+
+Requirements:
+
+- Validate note content.
+- Enforce configured character limits.
+- Verify note ownership through investigation association.
+- Return a not-found error when the note does not belong to the requested investigation.
+- Use stable ordering and pagination where needed.
+
+## 7.6 Analysis generation and persistence
+
+Reuse existing M24/M25 generation paths.
+
+Provide investigation-scoped endpoints equivalent to:
+
+```text
+POST /api/v1/investigations/{investigation_id}/alerts/{alert_id}/analyze
+POST /api/v1/investigations/{investigation_id}/alerts/{alert_id}/analyze-sequence
+```
+
+Requirements:
+
+- Alert must exist.
+- Investigation must exist.
+- Alert must be linked to the investigation, or the endpoint must perform an explicitly documented and validated association operation.
+- Reuse `get_analyst` and `get_sequence_analyst`.
+- Reuse the shared AI service.
+- Do not create another provider or generation semaphore.
+- Do not create a second prompt-generation pipeline.
+- Do not change M24/M25 evidence-selection semantics.
+- Save only successful, schema-valid analysis results.
+- Failed generation must not create a successful analysis record.
+- Database persistence must occur only after generation, in a new short-lived session.
+
+Do not make an LLM call merely because an investigation is retrieved.
+
+## 7.7 Saved analysis retrieval
+
+```text
+GET /api/v1/investigations/{investigation_id}/analyses
+GET /api/v1/investigations/{investigation_id}/analyses/{analysis_id}
+```
+
+Requirements:
+
+- Return saved records without invoking Ollama.
+- Preserve original generated timestamps.
+- Preserve original model information.
+- Preserve the saved evidence/event snapshot.
+- Preserve snapshot version.
+- Support pagination for analysis history.
+- Ensure an analysis cannot be retrieved through another investigation's ID.
+
+Opening a saved analysis must never silently regenerate it.
+
+# 8. Analysis Comparison — Explicitly Out of Scope
+
+Do not implement analysis comparison in M26.
+
+Do not add:
+
+- Comparison services.
+- Comparison API endpoints.
+- Comparison UI.
+- AI-generated comparison.
+- A third LLM generation path.
+
+This functionality belongs to M28.
+
+Important compatibility constraints for M28:
+
+- M25-to-M25 comparison may use deterministic event-ID set differences.
+- M24-to-M24 comparisons must not call cited references "all observed events". At most, they may compare model-cited references and prose/completeness metadata.
+- M24-to-M25 comparison must be rejected with HTTP 422.
+- Numeric confidence comparison is prohibited because M24/M25 use `confidence_basis`, not numeric confidence.
+
+Do not implement any of these comparison features in M26.
+
+# 9. Error Handling and API Contract Tests
+
+Follow existing error-response conventions.
+
+Add distinct error codes where required:
+
+```text
+INVESTIGATION_NOT_FOUND
+ANALYSIS_NOT_FOUND
+NOTE_NOT_FOUND
+LINK_NOT_FOUND
+INVALID_INVESTIGATION_TRANSITION
+```
+
+Add any additional error codes only when justified by existing patterns.
+
+Ensure all error-code values remain unique.
+
+Update:
+
+- `COLLECTION_URLS`
+- `EXPECTED_PREFIXES`
+- `ErrorCode`
+- API contract tests
+- Error-code distinctness tests
+
+Register:
+
+```text
+/api/v1/investigations
+```
+
+as a collection endpoint with the correct expected route prefix.
+
+Test the new API endpoints using the same contract-testing conventions as the existing API.
+
+Do not introduce a new API mutation convention without documenting and justifying it.
+
+# 10. Security and Privacy
+
+M26 must preserve the project's local-first security model.
+
+Requirements:
+
+- No cloud LLM integration.
+- No paid API.
 - No external telemetry.
-- No unrestricted database access for the model.
-- No filesystem access.
+- No automatic model downloads.
 - No shell execution.
-- No tool calling.
-- No credential exposure.
-- No raw prompt logging.
-- No raw response logging.
-- Bounded retrieval.
-- Bounded prompt.
-- Bounded response.
-- Operator-triggered analysis.
+- No filesystem access by the model.
+- No model tool calling.
+- No autonomous response or remediation.
+- No automatic firewall changes.
+- No automatic blocking.
+- No modification to detection logic.
+- No modification to alert severity or risk scores.
 
-Keep telemetry untrusted.
+The model must continue receiving only the bounded data explicitly supplied by M24/M25.
 
-Test prompt injection attempts across multiple sequence events.
+Investigation notes are operator-provided untrusted content.
 
-The LLM must not connect to:
+Never treat note contents as trusted system instructions.
 
-- Packet capture.
-- Packet processing.
-- Detection workers.
-- Alert creation.
-- Correlation workers.
-- Risk scoring.
-- Behavioural baseline workers.
-- ML training or anomaly evaluation.
+If notes are included in future AI analysis, they must be explicitly bounded and clearly delimited as untrusted data. Do not silently add notes to M24/M25 prompts in M26.
 
-Sequence analysis is advisory only.
+Do not log:
 
----
+- Full prompts.
+- Raw model responses.
+- Sensitive evidence payloads.
+- Credentials.
+- Local filesystem paths unnecessarily.
 
-## 17. No Detection or Risk Changes
+Log safe operational metadata such as:
 
-M25 must not modify:
+- Investigation ID.
+- Analysis type.
+- Model identifier.
+- Duration.
+- Success/failure category.
+- Persistence outcome.
 
-- Detection rules.
-- Alert severity.
-- Alert status.
-- Alert records.
-- Correlation results.
-- Risk scores.
-- Baseline calculations.
-- ML training.
-- Anomaly evaluations.
-- Packet capture.
-- Packet processing.
-- Network blocking.
-- Firewall configuration.
-- Incident remediation.
+Do not expose internal exception traces through API responses.
 
-The AI may interpret available records but must never change them.
+# 11. Database Integrity and Performance
 
-Do not create new confirmed alerts from AI-generated hypotheses.
+Requirements:
 
----
+- Use appropriate foreign keys.
+- Use indexes for investigation ID, status, timestamps, and relevant lookup columns.
+- Avoid unbounded queries.
+- Use pagination for collection endpoints.
+- Apply configured per-investigation link limits.
+- Keep notes and analysis payloads bounded.
+- Avoid N+1 query patterns.
+- Use transactions for short persistence operations.
+- Do not hold write transactions during model generation.
+- Ensure failed writes roll back cleanly.
+- Ensure existing monitoring and packet capture continue when AI is disabled or unavailable.
 
-## 18. Persistence Scope
+Do not modify existing packet-retention, baseline-retention, anomaly-retention, or alert behavior.
 
-Keep sequence analysis transient in M25 unless an additive persistence change is technically unavoidable and separately justified.
+Do not introduce additional background workers or periodic tasks unless a demonstrated requirement makes them necessary.
 
-Do not introduce permanent investigation history.
+# 12. Testing Requirements
 
-Do not store raw prompts or raw model output.
+Add focused tests for each layer.
 
-M26 owns the full AI Investigation Dashboard and investigation-history experience.
-
----
-
-## 19. Testing Requirements
-
-### 19.1 Actual persistence inventory tests
-
-Seed real persisted records through the application's actual persistence path.
-
-Verify retrieval for:
-
-- Alerts.
-- Connections.
-- Anomaly evaluations.
-- Baseline windows.
-
-Verify that:
-
-- `alert_evidence` rows are attributes, not timeline events.
-- Multiple evidence rows do not create duplicate alert events.
-- Findings are reported as unavailable historical records.
-- Correlation is reported as volatile/unavailable for historical reconstruction.
-- The unwritten legacy behavioural baseline table is not treated as an active source.
-- Packets are not included as timeline events.
-
-Do not use a mocked sequence collector for this mandatory test.
-
-### 19.2 Device identity tests
+## 12.1 Status tests
 
 Test:
 
-1. MAC-first device ID recovered from alert evidence.
-2. IP-key device ID recovered from alert evidence.
-3. Missing device evidence.
-4. Invalid device evidence JSON.
-5. Multiple device evidence rows with different roles.
-6. Missing `source_device_id` and `destination_device_id` on `Alert.from_record`.
-7. Exact anomaly `device_key` join.
-8. Exact baseline `device_key` join.
-9. Device identity unavailable.
-10. No fabricated IP-to-MAC conversion.
+- Initial status.
+- Every allowed transition.
+- Every rejected transition.
+- Invalid status values.
+- Closed investigation cannot be reopened.
+- Archived investigation cannot be reopened.
+- Archiving an open investigation is rejected.
+- Archiving a closed investigation succeeds.
+- Repeated archive behavior is deterministic.
 
-### 19.3 Connection tests
-
-Test:
-
-1. Connection starting inside the window.
-2. Connection starting before the window and ending inside it.
-3. Connection overlapping the entire window.
-4. Connection ending before the window.
-5. Connection with null `end_time`.
-6. Connection starting after the window.
-7. Missing connection identifier on the alert.
-8. Explicit connection identifier where available.
-9. Verified device foreign-key mapping.
-10. Unverified device mapping.
-
-Prove that the overlap query does not miss connections that began before the window.
-
-### 19.4 Event-specific relationship tests
+## 12.2 Repository tests
 
 Test:
 
-- Direct alert relationships.
-- Exact device-key anomaly relationships.
-- Exact device-key baseline relationships.
-- Verified connection device relationships.
-- Explicit connection ID where available.
-- Shared IP address as contextual evidence only where the source supports it.
-- Temporal proximity without a verified relationship.
-- Different devices.
-- Unknown identity.
-- Unavailable correlation.
-- Failed source retrieval.
+- Investigation creation.
+- Investigation retrieval.
+- Investigation update.
+- Status persistence.
+- Archival timestamp persistence.
+- Link creation and retrieval.
+- Duplicate-link rejection.
+- Link deletion.
+- Note creation, update, retrieval, deletion.
+- Analysis persistence and retrieval.
+- Pagination.
+- Foreign-key behavior.
+- Transaction rollback.
+- Persistence across database/application restart.
 
-Verify that anomaly and baseline records never receive invented addresses, ports, or peers.
-
-### 19.5 Timestamp and ordering tests
-
-Test:
-
-1. Naive UTC timestamps.
-2. API rendering with `+00:00`.
-3. Correct source timestamp selection.
-4. Stable tie-breaking.
-5. Missing timestamps.
-6. Invalid timestamps.
-7. Connection start/end representation.
-8. Evidence row write time not used as alert observation time.
-9. Packet timestamps not accidentally used as alert timestamps.
-10. Duplicate evidence rows not creating timeline events.
-
-### 19.6 Retention and completeness tests
+## 12.3 Service tests
 
 Test:
 
-- Alerts beyond the baseline retention window.
-- Connections without configured expiry.
-- Anomaly records beyond 30 days.
-- Baseline windows beyond 7 days.
-- Empty sources.
-- Unavailable sources.
-- Failed sources.
-- Identity unavailable.
-- Event count limits.
-- Evidence size limits.
-- Truncation.
-- Anchor preservation.
-- Category-level truncation disclosure.
-- Undated records.
+- Creating an investigation from an alert.
+- Creating an investigation without an alert, if supported.
+- Multiple investigations referencing one alert.
+- Invalid alert references.
+- Invalid link references.
+- Link count limit.
+- Note character limit.
+- Snapshot character limit.
+- Analysis association validation.
+- Failed AI generation does not save an analysis.
+- Successful AI generation is persisted.
+- Persistence failure after generation is reported accurately.
+- Retrieval of a saved analysis does not call Ollama.
 
-Verify that missing baseline data after seven days is described as a retention limitation, not inactivity.
-
-### 19.7 Prompt and schema tests
+## 12.4 M24 snapshot tests
 
 Test:
 
-- Trusted/untrusted boundaries.
-- Injection attempts in multiple events.
-- Sequence evidence budget.
-- Prompt character ceiling.
-- Output token ceiling.
-- Structured timeline schema.
-- Timeline event references.
-- Observation event references.
-- Relationship references.
-- Invalid references.
-- Fabricated timestamps.
-- Fabricated event identifiers.
-- Incomplete JSON.
-- Invalid structured output.
-- Output exceeding limits.
-- Section-specific character limits.
+- Actual `EvidenceSet` is exposed through `AnalysisResult`.
+- The snapshot includes the evidence supplied to the model.
+- Evidence completeness is preserved.
+- Dropped sections are preserved.
+- Model-generated citations are not substituted for the complete evidence list.
+- `generated_at` is owned by the analysis result.
+- Existing M24 API behavior remains backwards-compatible or changes only additively.
 
-Verify that a free-text timeline cannot bypass reference validation.
-
-### 19.8 API regression tests
+## 12.5 M25 snapshot tests
 
 Test:
 
-- Successful sequence analysis.
-- Missing anchor alert.
-- Invalid alert ID.
-- Missing anchor timestamp.
-- Insufficient related evidence.
+- Actual `AiSequenceData.events` are persisted.
+- Event IDs are preserved.
+- Event order is preserved.
+- Relationship classifications are preserved.
+- Source availability is preserved.
+- Truncation and dropped-event metadata are preserved.
+- Device identity and identity basis are preserved.
+- Generated timestamp and model information are preserved.
+
+## 12.6 SQLite concurrency and transaction tests
+
+These are mandatory.
+
+Test that:
+
+1. Analysis generation begins without an open persistence transaction.
+2. The database is not held in a write transaction while the model generates.
+3. A separate short-lived session is opened for persistence after generation.
+4. A persistence exception rolls back the insert.
+5. Existing monitoring/database operations are not blocked by a transaction held during LLM generation.
+
+Use controlled mocks or synchronization barriers where necessary.
+
+Do not use arbitrary sleeps as the only proof of transaction behavior.
+
+## 12.7 API tests
+
+Test:
+
+- All collection and detail routes.
+- Creation and update validation.
+- Every lifecycle action.
+- Invalid transitions.
+- Archive behavior.
+- Link CRUD.
+- Note CRUD.
+- M24 generation and persistence.
+- M25 generation and persistence.
+- Saved analysis retrieval.
+- Pagination and filters.
+- Missing investigation.
+- Missing alert.
+- Missing analysis.
+- Missing note.
+- Missing link.
+- Duplicate link.
+- Snapshot size violation.
+- Link count violation.
 - AI disabled.
-- Ollama unavailable.
+- AI unavailable.
 - Model missing.
-- Generation timeout.
-- Generation slot busy.
-- Invalid JSON.
-- Invalid schema.
-- Invalid event reference.
-- Prompt budget exceeded.
-- Client-supplied evidence ignored.
-- Client cannot override model or provider.
-- Existing M23 endpoints unchanged.
-- Existing M24 single-alert analysis unchanged.
+- Timeout.
+- Busy semaphore.
+- Invalid model output.
+- Database persistence failure.
+- No accidental generation on saved-analysis retrieval.
 
-### 19.9 Frontend tests
+## 12.8 Regression tests
 
-Test:
+Run the complete existing backend suite.
 
-- Sequence action visibility.
-- AI status gating.
-- Request initiation.
-- Duplicate request prevention.
-- Loading state.
-- Backend ordering preserved.
-- Timeline references rendered.
-- Relationship basis rendered.
-- Contextual event distinction.
-- Missing timestamps.
-- Retention gaps.
-- Truncated sequence.
-- Insufficient evidence.
-- Busy generation.
-- Runtime unavailable.
-- Invalid response.
-
-### 19.10 Live Ollama integration
-
-Run a real sequence analysis using:
-
-- The configured local Ollama runtime.
-- The configured installed model, such as `llama3.2:3b` if still available.
-- A seeded anchor alert.
-- Actual persisted related alerts, connections, anomalies, and baseline windows where available.
-- The real sequence collector.
-- The real relationship classifier.
-- The real ordering service.
-- The real prompt builder.
-- The real JSON generation and validators.
+M24 and M25 must continue to work.
 
 Verify:
 
-- Event selection.
-- Device identity recovery.
-- Correct source-specific joins.
-- Correct chronological order.
-- Structured JSON validity.
-- Timeline citation validity.
-- Source availability.
-- Retention limitations.
-- Truncation disclosure.
-- Generation duration.
-- Output token count.
+- M23 AI configuration remains functional.
+- M24 alert analysis remains functional.
+- M25 sequence analysis remains functional.
+- Existing alert behavior remains unchanged.
+- Existing correlation behavior remains unchanged.
+- Existing anomaly and baseline behavior remains unchanged.
+- Packet capture and persistence remain functional.
+- Retention behavior remains unchanged.
 
-Do not claim semantic accuracy, attack detection accuracy, or malicious classification reliability based on a single live run.
+Report newly added test counts separately from the full regression total. Do not confuse existing tests with newly added tests.
 
----
-
-## 20. Full Regression
-
-Run the complete M0–M24 regression suites.
-
-Include:
-
-- Backend tests.
-- Security regression tests.
-- API tests.
-- Frontend tests.
-- Type checking.
-- Linting.
-- Formatting.
-- Production build.
-- M23 AI Configuration.
-- M24 single-alert analysis.
-- Monitoring APIs.
-- Dashboard APIs.
-
-Verify that:
-
-- Existing AI status behaviour remains unchanged.
-- Existing single-alert analysis works.
-- Monitoring continues when Ollama is disabled.
-- Monitoring continues when Ollama is stopped.
-- Monitoring continues when the configured model is missing.
-- Sequence analysis failure cannot interrupt monitoring.
-- Alert and risk records remain unchanged before and after analysis.
-
-Report exact pass, fail, error, and skip counts.
-
----
-
-## 21. Documentation
+# 13. Documentation
 
 Create:
 
-```
-docs/29_M25_Intelligent_Log_Sequence_Analysis.md
-```
+`docs/30_M26_Investigation_Persistence_and_API.md`
 
-Verify the existing documentation numbering before creating the file.
+Before creating it, verify that this is the correct next design-document number.
 
 Document:
 
-1. M25 objective.
-2. Actual event inventory.
-3. Supported and excluded event sources.
-4. Persistence and retention behaviour.
-5. Device identity recovery.
-6. Connection relationship limitations.
-7. Source-specific relationship rules.
-8. Timestamp semantics.
-9. Connection interval retrieval.
-10. Chronological ordering.
-11. Duplicate handling.
-12. Completeness and truncation.
-13. Prompt and context budgets.
-14. Structured response schema.
-15. Event reference validation.
-16. API contract.
-17. Frontend workflow.
-18. Privacy and security.
-19. Test instructions.
-20. Live Ollama results.
-21. Performance measurements.
-22. Known limitations.
-23. M26 scope.
+1. M26 objectives.
+2. Repository findings.
+3. Architecture.
+4. Database tables and relationships.
+5. Migration and initialization approach.
+6. Status lifecycle and transition table.
+7. Archival policy.
+8. Link types and relationship strengths.
+9. Note management.
+10. M24 evidence snapshot change.
+11. M25 sequence snapshot handling.
+12. Snapshot versioning.
+13. Analysis generation and persistence flow.
+14. SQLite transaction-safety design.
+15. API endpoint reference.
+16. Error codes.
+17. Pagination and settings.
+18. Retention policy.
+19. Security and privacy.
+20. Testing results.
+21. Known limitations.
+22. M27 and M28 scope boundaries.
 
-Do not overwrite M23 or M24 milestone documentation.
+### Update `docs/TODO.md`
 
----
+The existing TODO document is stale and still identifies M23 as the current completed milestone.
 
-## 22. Explicitly Out of Scope
+Update it to accurately show:
 
-Do not implement:
+- M23 complete.
+- M24 complete.
+- M25 complete.
+- M26 complete only after implementation and validation.
+- M27 as the next frontend milestone.
+- M28 as the planned analysis-comparison milestone.
 
-- Persistent investigation history.
-- Full AI investigation dashboard.
-- Long-term AI memory.
-- Autonomous incident response.
-- Automatic alert creation from AI hypotheses.
+Do not mark a milestone complete before its release gates pass.
+
+Update the main README only if necessary to reflect the new backend capabilities. Avoid unrelated README restructuring.
+
+# 14. Explicitly Out of Scope
+
+Do not implement any of the following in M26:
+
+- React investigation overview.
+- Investigation detail workspace.
+- Sidebar navigation changes.
+- Frontend API hooks or pages.
+- Frontend analysis history.
+- Frontend notes editor.
+- Frontend comparison interface.
+- Analysis comparison service.
+- M24/M25 comparison endpoint.
+- AI-generated comparison.
+- A third LLM generation path.
+- URL routing or React Router.
+- Deep links or bookmarkable investigations.
+- Incident persistence.
+- Incident-to-investigation links.
+- Automatic investigation creation for every alert.
+- Automatic investigation based on risk score.
+- Autonomous response.
+- Firewall changes.
 - Automatic blocking.
-- Firewall integration.
-- Cloud LLM APIs.
-- Model fine-tuning.
-- Model training.
-- Automatic model downloads.
-- Unbounded historical queries.
-- Arbitrary client-supplied event sequences.
-- Historical reconstruction of volatile findings.
-- Historical reconstruction of volatile incidents.
-- Packet-level timeline analysis.
-- New detection rules.
-- Changes to risk scoring.
+- Cloud LLM.
+- Fine-tuning.
+- New ML models.
+- Changes to M21, M22, M24, or M25 detection semantics.
+- Changes to alert risk scoring.
+- Packet-level timeline expansion.
+- Automatic deletion of investigation records.
 
-M26 remains responsible for the full AI Investigation Dashboard.
+The frontend will be implemented in M27.
 
----
+Analysis comparison will be implemented in M28.
 
-## 23. Completion Criteria
+# 15. Implementation Phases
 
-M25 is complete only when:
+Follow these phases in order.
 
-- Actual repository and source models have been inspected.
-- Event inventory is documented.
-- Only the four supported timeline event categories are included.
-- Findings and incidents are not fabricated as historical events.
-- Alert evidence rows are not independent timeline events.
-- Device identity is recovered through `alert_evidence`.
-- Anomaly and baseline joins use exact `device_key`.
-- Anomaly and baseline records contain no invented network fields.
-- Connection interval retrieval uses correct overlap logic.
-- Connection ID limitations are respected.
-- Timestamp semantics are correct for each source.
-- Naive UTC is normalized and rendered as `+00:00`.
-- Ordering is deterministic.
-- Missing timestamps are handled honestly.
-- Retention gaps are disclosed.
-- Sequence retrieval is bounded.
-- Truncation is deterministic and disclosed.
-- A separate sequence evidence budget exists.
-- Context and output configuration is updated and validated.
-- Timeline output is structured.
-- All timeline references are independently validated.
-- Other factual event claims are reference-validated.
-- Prompt injection protections are tested.
-- Existing M23 generation infrastructure is reused.
-- No second semaphore or Ollama client is introduced.
-- API behaviour is tested.
-- Frontend timeline is backend-ordered.
-- M24 remains functional.
-- Detection and risk logic remain unchanged.
-- Real persistence inventory tests pass.
-- Live Ollama sequence test is executed.
-- Full regression passes.
-- Documentation is complete.
+### Phase 1 — Repository inspection
 
-Only after all required gates pass, create:
+Inspect the actual implementation and document findings.
 
-```
-git tag -a v0.0.25 -m "M25: Intelligent Log and Sequence Analysis"
-```
+Resolve any specification discrepancies before coding.
 
-Do not create the tag if implementation or verification remains incomplete.
+### Phase 2 — Data model and initialization
 
----
+Implement:
 
-## 24. Final Implementation Report
+- Four database models.
+- Database initialization.
+- Idempotent upgrade integration.
+- Foreign keys.
+- Indexes.
+- Constraints.
 
-Provide a detailed completion report containing:
+### Phase 3 — Lifecycle and repositories
 
-1. Implementation summary.
-2. Actual event inventory.
-3. Supported and excluded event sources.
-4. Device identity recovery implementation.
-5. Relationship classification.
-6. Connection overlap query implementation.
-7. Timestamp handling.
-8. Ordering and deduplication.
-9. Retention behaviour.
-10. Completeness and truncation.
-11. Prompt and context configuration.
-12. Structured response schema.
-13. Citation validation.
-14. Backend files created and modified.
-15. Frontend files created and modified.
-16. Database migrations or indexes, if any.
-17. API changes.
-18. Security and privacy controls.
-19. Exact automated test counts.
-20. Live Ollama results.
-21. Performance measurements.
-22. Full regression results.
-23. Known limitations.
-24. Confirmation that detection and risk logic remained unchanged.
-25. Commit and tag details.
+Implement:
 
-Distinguish implemented, partially implemented, skipped, and untested functionality.
+- `app/investigations/status.py`.
+- Investigation repository.
+- Link repository.
+- Note repository.
+- Analysis repository.
 
-Do not claim independent verification unless the relevant tests were actually executed.
+Add repository tests.
 
----
+### Phase 4 — Settings and services
 
-# Final Engineering Principle
+Implement the five required settings.
 
-M25 must produce a trustworthy chronological sequence from persisted security records.
+Implement:
 
-The backend determines which records exist, what their timestamps mean, and which relationships are supported.
+- Investigation service.
+- Link service.
+- Note service.
+- Analysis persistence service.
 
-The AI explains the supplied sequence without inventing missing history or strengthening uncertain relationships.
+Ensure database transactions remain short-lived.
 
-**One alert with multiple evidence rows is still one timeline event. An anomaly without a device-key match is not a related anomaly. A connection that overlaps the window must not be missed. A missing baseline after its retention period is not evidence of inactivity.**
+### Phase 5 — M24/M25 integration
 
-Preserve those distinctions throughout implementation.
+Make the minimum required M24 `AnalysisResult` evidence and timestamp change.
+
+Reuse the existing M24 and M25 generation services.
+
+Implement analysis persistence only after successful generation.
+
+Add snapshot and transaction-safety tests.
+
+### Phase 6 — API implementation
+
+Implement all required investigation, lifecycle, link, note, and analysis endpoints.
+
+Follow existing dependency-injection and error-response conventions.
+
+Update contract tests and error codes.
+
+### Phase 7 — Security and regression validation
+
+Run focused tests.
+
+Run the complete backend test suite.
+
+Run type checking and linting using the repository's actual tools.
+
+Check that packet capture and monitoring remain unaffected.
+
+### Phase 8 — Documentation and release
+
+Update the design document and TODO.
+
+Review the complete diff.
+
+Check for accidental changes to M23–M25 behavior.
+
+Commit and create the annotated release tag only after all release gates pass.
+
+# 16. Git and Release Requirements
+
+Target release:
+
+`v0.0.26`
+
+Baseline:
+
+`v0.0.25`
+
+Before tagging:
+
+1. Verify current branch and working-tree state.
+2. Verify the baseline tag.
+3. Review all changed files.
+4. Run the complete backend test suite.
+5. Run type checking and linting.
+6. Verify documentation.
+7. Verify no unrelated files were modified.
+8. Verify no secrets, local model data, database files, or generated artifacts were committed.
+9. Confirm all release gates pass.
+
+Create an annotated tag:
+
+`v0.0.26`
+
+Do not create the tag if tests, type checks, linting, or build/release validation fail.
+
+Do not overwrite an existing tag.
+
+Report the actual commit hash and tag status.
+
+# 17. Completion Report — Mandatory
+
+When implementation is finished, provide a detailed report.
+
+Do not simply state that M26 is complete.
+
+Include:
+
+### A. Repository inspection
+- Actual architecture findings.
+- Existing patterns reused.
+- Specification discrepancies discovered.
+
+### B. Database
+- Four tables implemented.
+- Fields and relationships.
+- Indexes and constraints.
+- Initialization and upgrade behavior.
+- Foreign-key behavior.
+
+### C. Lifecycle
+- Status transition table.
+- Archive behavior.
+- Validation and error handling.
+
+### D. Links and notes
+- Supported link types.
+- Relationship-strength handling.
+- Duplicate prevention.
+- Note validation and limits.
+
+### E. M24 integration
+- Exact `AnalysisResult` changes.
+- Evidence snapshot contents.
+- Generated timestamp handling.
+- Backwards-compatibility results.
+
+### F. M25 integration
+- Sequence snapshot contents.
+- Event and completeness preservation.
+
+### G. AI persistence
+- Generation and persistence flow.
+- Transaction-safety implementation.
+- Snapshot versioning.
+- Persistence-failure handling.
+- Confirmation that retrieval does not regenerate analysis.
+
+### H. API
+- All implemented endpoints.
+- Request/response examples.
+- Error codes.
+- Pagination and filtering.
+
+### I. Settings and retention
+- Five settings and actual defaults.
+- Validation behavior.
+- Retention decision.
+
+### J. Security and privacy
+- Prompt and response logging behavior.
+- Local-only inference confirmation.
+- Advisory-only guarantees.
+- Confirmation that no incident links or `ai_insights` reuse were introduced.
+
+### K. Tests
+Provide exact counts:
+
+- Newly added unit tests.
+- Newly added repository tests.
+- Newly added service tests.
+- Newly added API tests.
+- M24/M25 integration tests.
+- SQLite transaction-safety tests.
+- Full backend regression tests.
+- Failed, skipped, and errored tests.
+
+Do not claim a test passed unless it was actually executed.
+
+### L. Quality checks
+- Type checking.
+- Linting.
+- Any other repository-required validation.
+- Git diff review.
+
+### M. Documentation
+- Files created.
+- Files updated.
+
+### N. Git and release
+- Commit hash.
+- Annotated tag status.
+- Working-tree status.
+
+### O. Known limitations
+List any incomplete, deferred, or constrained functionality honestly.
+
+### P. Next milestone
+State that M27 is the investigation dashboard frontend milestone and M28 is analysis comparison.
+
+# 18. Final Acceptance Criteria
+
+M26 is complete only when all of the following are true:
+
+- [ ] Four investigation-related tables are implemented.
+- [ ] Database initialization and upgrades are idempotent.
+- [ ] Investigation CRUD operations work.
+- [ ] Four-status lifecycle is enforced.
+- [ ] Archival uses `archived_at`, not a fifth status.
+- [ ] Closed investigations cannot be reopened.
+- [ ] Links support only verified persistent record types.
+- [ ] Investigations link to alerts, never volatile incidents.
+- [ ] Duplicate links are rejected.
+- [ ] Notes are bounded and validated.
+- [ ] Five required settings are implemented.
+- [ ] Investigation retention policy is documented.
+- [ ] M24 `AnalysisResult` exposes the actual supplied evidence.
+- [ ] M24 generated timestamp is owned by the analysis result.
+- [ ] M25 event snapshots preserve the actual supplied event list.
+- [ ] Saved analyses preserve their original evidence snapshots.
+- [ ] Analysis generation occurs outside database transactions.
+- [ ] Persistence uses a separate short-lived session.
+- [ ] Persistence failure is reported accurately.
+- [ ] Saved analysis retrieval never invokes Ollama.
+- [ ] Existing M24/M25 services are reused.
+- [ ] No third AI generation path exists.
+- [ ] API contract tests are updated.
+- [ ] Error-code uniqueness tests pass.
+- [ ] Full backend regression suite passes.
+- [ ] M23, M24, and M25 behavior remains intact.
+- [ ] Documentation and TODO are updated.
+- [ ] No frontend or comparison scope has leaked into M26.
+- [ ] All release gates pass.
+- [ ] Annotated tag `v0.0.26` is created only after successful validation.
+
+**Implementation principle:** Prefer small, explicit, testable changes that reuse existing NetWatch AI architecture. Preserve evidence provenance, keep SQLite transactions short, and never claim that an AI-generated interpretation is stronger than the evidence actually supplied to the model.

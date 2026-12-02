@@ -36,6 +36,7 @@ from app.api.v1 import (
     evidence,
     health,
     incidents,
+    investigations,
     notifications,
     packets,
     reports,
@@ -86,6 +87,14 @@ api_router.include_router(reports.router, prefix="/reports", tags=["reports"])
 api_router.include_router(settings.router, prefix="/settings", tags=["settings"])
 api_router.include_router(
     notifications.router, prefix="/notifications", tags=["notifications"])
+
+# Operator investigations (M26). After the monitoring surfaces and before the
+# LLM group: an investigation is a workflow over alerts and analyses, so it needs
+# both to exist, and the one group whose availability depends on a process
+# outside this application still comes last (M23.9).
+api_router.include_router(
+    investigations.router, prefix="/investigations", tags=["investigations"]
+)
 
 # Local LLM infrastructure (M23.9). Last in the document because it is the only
 # group whose availability depends on a process outside this application: an

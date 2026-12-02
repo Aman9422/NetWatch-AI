@@ -401,7 +401,10 @@ def analyze_alert(
 
     payload = AiAnalysisData(
         alert_id=result.alert_id,
-        generated_at=_utc_now_iso(),
+        # Read from the analysis result rather than stamped here (M26): the exact
+        # same instant is what an investigation persists, so the live response and
+        # a saved record cannot disagree about when the analysis was produced.
+        generated_at=result.generated_at or _utc_now_iso(),
         model=result.model,
         analysis=result.analysis,
         completeness=result.completeness,
@@ -493,7 +496,7 @@ def analyze_sequence(
     evidence = result.evidence
     payload = AiSequenceData(
         alert_id=result.alert_id,
-        generated_at=_utc_now_iso(),
+        generated_at=result.generated_at or _utc_now_iso(),
         model=result.model,
         window=SequenceWindowView(
             start=evidence.completeness.window_start,

@@ -25,6 +25,7 @@ export {
   apiGet,
   apiPost,
   apiPut,
+  apiDelete,
   apiDownload,
   filenameFromDisposition,
   CLIENT_FALLBACK_MESSAGE,
@@ -71,6 +72,7 @@ export {
   DevicePaths,
   EvidencePaths,
   IncidentPaths,
+  InvestigationPaths,
   NotificationPaths,
   PacketPaths,
   ReportPaths,
@@ -181,6 +183,38 @@ export {
   fetchIncidents,
   fetchOpenIncidents,
 } from './incidents'
+
+/**
+ * Operator investigations (M26 section 7).
+ *
+ * The analysis functions below are the only calls in the application that
+ * *generate* within a workflow, and they are given a longer timeout than the
+ * client's default for that reason. Reading analysis history is separate and
+ * never invokes the model.
+ */
+export {
+  ANALYSIS_TIMEOUT_MS,
+  addInvestigationLink,
+  addInvestigationNote,
+  analyzeInvestigationAlert,
+  analyzeInvestigationSequence,
+  applyInvestigationAction,
+  compareInvestigationAnalyses,
+  createInvestigation,
+  deleteInvestigationNote,
+  fetchInvestigation,
+  fetchInvestigationAnalyses,
+  fetchInvestigationAnalysis,
+  fetchInvestigationLinks,
+  fetchInvestigationNotes,
+  fetchInvestigations,
+  fetchInvestigationSummary,
+  fetchInvestigationVocabulary,
+  removeInvestigationLink,
+  updateInvestigation,
+  updateInvestigationNote,
+} from './investigations'
+export type { InvestigationAction, InvestigationUpdate } from './investigations'
 
 // ── Derived views and operational surface ────────────────────────────────────
 

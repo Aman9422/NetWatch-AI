@@ -237,3 +237,51 @@ export const AiPaths = {
   analyzeSequence: (alertId: number): string =>
     `/ai/alerts/${alertId}/analyze-sequence`,
 } as const
+
+/**
+ * Operator investigations (M26 section 7).
+ *
+ * The lifecycle is four explicit POST actions rather than one status field,
+ * matching the alert and incident routers: `/start`, `/submit-for-review`,
+ * `/close` and `/archive` are the only ways a status moves, and each is
+ * validated against the server's transition table.
+ *
+ * `compare` carries the two analysis ids as query parameters, because the
+ * comparison is a *reading* of two stored records rather than a new resource.
+ */
+export const InvestigationPaths = {
+  list: '/investigations',
+  summary: '/investigations/summary',
+  vocabulary: '/investigations/vocabulary',
+  detail: (investigationId: number): string => `/investigations/${investigationId}`,
+  update: (investigationId: number): string =>
+    `/investigations/${investigationId}/update`,
+  start: (investigationId: number): string =>
+    `/investigations/${investigationId}/start`,
+  submitForReview: (investigationId: number): string =>
+    `/investigations/${investigationId}/submit-for-review`,
+  close: (investigationId: number): string =>
+    `/investigations/${investigationId}/close`,
+  archive: (investigationId: number): string =>
+    `/investigations/${investigationId}/archive`,
+  links: (investigationId: number): string =>
+    `/investigations/${investigationId}/links`,
+  link: (investigationId: number, linkId: number): string =>
+    `/investigations/${investigationId}/links/${linkId}`,
+  notes: (investigationId: number): string =>
+    `/investigations/${investigationId}/notes`,
+  noteUpdate: (investigationId: number, noteId: number): string =>
+    `/investigations/${investigationId}/notes/${noteId}/update`,
+  note: (investigationId: number, noteId: number): string =>
+    `/investigations/${investigationId}/notes/${noteId}`,
+  analyses: (investigationId: number): string =>
+    `/investigations/${investigationId}/analyses`,
+  analysis: (investigationId: number, analysisId: number): string =>
+    `/investigations/${investigationId}/analyses/${analysisId}`,
+  analyzeAlert: (investigationId: number): string =>
+    `/investigations/${investigationId}/analyses/alert`,
+  analyzeSequence: (investigationId: number): string =>
+    `/investigations/${investigationId}/analyses/sequence`,
+  compare: (investigationId: number): string =>
+    `/investigations/${investigationId}/compare`,
+} as const

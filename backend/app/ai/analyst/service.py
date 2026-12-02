@@ -66,6 +66,13 @@ class AnalysisResult:
             already been checked against the references actually supplied.
         completeness: What the analysis was and was not shown, copied from the
             server's evidence set rather than from the model.
+        evidence: The evidence set the model was actually given, after
+            truncation (M26). **Not the same thing as
+            ``analysis.verified_evidence``**: that is what the model *chose to
+            cite*, while this is everything it *was shown*. An investigation
+            that stored only the citations could not say what the model looked
+            at and declined to mention, which is exactly the distinction M26
+            requires it to preserve.
         dropped_sections: Sections removed to fit the prompt budget, in drop
             order. Empty when the whole evidence set fitted.
         prompt_chars: Length of the prompt that was sent, for the report.
@@ -79,12 +86,14 @@ class AnalysisResult:
     alert_id: int
     analysis: AlertAnalysis
     completeness: EvidenceCompletenessView
+    evidence: EvidenceSet | None = None
     dropped_sections: list[str] = field(default_factory=list)
     prompt_chars: int = 0
     output_tokens: int = 0
     duration_ms: float = 0.0
     done_reason: str = ""
     model: str = ""
+    generated_at: str = ""
 
 
 class AlertAnalyst:
@@ -140,13 +149,28 @@ class AlertAnalyst:
             alert_id=alert_id,
             analysis=analysis,
             completeness=_completeness_of(evidence, dropped),
+            evidence=evidence,
             dropped_sections=list(dropped),
             prompt_chars=len(prompt),
             output_tokens=int(generation.output_tokens),
             duration_ms=float(generation.total_ms),
             done_reason=str(generation.done_reason),
             model=str(generation.model or self._service.model),
+            generated_at=_utc_now_iso(),
         )
+
+
+def _utc_now_iso() -> str:
+    """Return the current UTC instant as ISO-8601 (M26).
+
+    The one place this value is produced for an analysis. The API route and an
+    investigation that saves the result both read it from the result, so neither
+    can stamp a different time for the same generation — and a saved analysis
+    records when it was *generated* rather than when it happened to be persisted.
+    """
+    from datetime import datetime, timezone
+
+    return datetime.now(timezone.utc).isoformat()
 
 
 def _check_instruction_budget(service: AiService) -> None:

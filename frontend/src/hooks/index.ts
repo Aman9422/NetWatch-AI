@@ -154,3 +154,26 @@ export type { SystemResource } from './useSystemStatus'
 
 export { useNotifications } from './useNotifications'
 export type { NotificationOptions, NotificationResource } from './useNotifications'
+
+// ── Investigations (M26) ────────────────────────────────────────────────────
+
+export { useInvestigations, useInvestigationVocabulary } from './useInvestigations'
+export type {
+  InvestigationListOptions,
+  InvestigationListResource,
+} from './useInvestigations'
+
+export {
+  useInvestigationActions,
+  useInvestigationAnalysisActions,
+  useInvestigationAnalyses,
+  useInvestigationAnalysis,
+  useInvestigationDetail,
+  useInvestigationLinks,
+  useInvestigationNotes,
+  useWorkspaceVocabulary,
+} from './useInvestigation'
+export type {
+  InvestigationAnalysisActions,
+  InvestigationWorkspaceActions,
+} from './useInvestigation'

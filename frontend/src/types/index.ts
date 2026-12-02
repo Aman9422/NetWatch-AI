@@ -203,6 +203,38 @@ export type {
 export { AI_STATES, RELATIONSHIP_STRENGTHS, isAiReady, isAiState } from './ai'
 
 export type {
+  Investigation,
+  InvestigationAnalysis,
+  InvestigationAnalysisDetail,
+  InvestigationAnalysisList,
+  InvestigationAnalysisSaved,
+  InvestigationAnalysisType,
+  InvestigationComparison,
+  InvestigationComparisonSide,
+  InvestigationDetail,
+  InvestigationLink,
+  InvestigationLinkList,
+  InvestigationLinkType,
+  InvestigationList,
+  InvestigationNote,
+  InvestigationNoteList,
+  InvestigationPriority,
+  InvestigationQuery,
+  InvestigationStatus,
+  InvestigationStrength,
+  InvestigationSummary,
+  InvestigationVocabulary,
+} from './investigation'
+export {
+  INVESTIGATION_ANALYSIS_TYPES,
+  INVESTIGATION_LINK_TYPES,
+  INVESTIGATION_PRIORITIES,
+  INVESTIGATION_STATUSES,
+  INVESTIGATION_STRENGTHS,
+  isInvestigationStatus,
+} from './investigation'
+
+export type {
   DatabaseState,
   GeneratedReport,
   HealthCheck,

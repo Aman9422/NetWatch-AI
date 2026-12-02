@@ -325,6 +325,27 @@ export function apiPut<T>(
   )
 }
 
+/**
+ * Perform a DELETE and return its `data`.
+ *
+ * Added for M26, which is the first milestone to expose a resource that can be
+ * removed through the API (an investigation link or note). It shares the base
+ * URL, the envelope and the error translation with every other verb rather than
+ * being a raw `fetch` in a service module: a `404` from a delete must reach the
+ * caller as the same `ApiError` any other request's would.
+ *
+ * A delete carries no body, so nothing here can be sent as one.
+ */
+export function apiDelete<T>(
+  path: string,
+  options: RequestOptions = {},
+): Promise<T> {
+  return apiRequest<T>(path, { method: 'DELETE' }, undefined, {
+    signal: options.signal,
+    timeoutMs: options.timeoutMs,
+  })
+}
+
 // ── Files ────────────────────────────────────────────────────────────────────
 
 /** A file the backend served, ready to be handed to the browser (M17.11). */

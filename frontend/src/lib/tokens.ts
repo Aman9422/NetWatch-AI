@@ -78,6 +78,48 @@ export const INCIDENT_STATUS_COLORS: Readonly<Record<string, string>> = {
   dismissed: C.dim,
 }
 
+/**
+ * M26 investigation lifecycle states, mapped to a colour the design uses.
+ *
+ * `closed` is grey rather than green: finishing an investigation is not a
+ * success, it is a piece of work that stopped needing attention. Nothing here
+ * implies a security verdict — an investigation is a notebook, not a conclusion.
+ */
+export const INVESTIGATION_STATUS_COLORS: Readonly<Record<string, string>> = {
+  open: C.accent,
+  in_progress: C.warning,
+  under_review: C.purple,
+  closed: C.dim,
+}
+
+/**
+ * M26 investigation priorities, mapped to a colour the design uses.
+ *
+ * This is the operator's own triage label, never a computed severity, which is why
+ * `normal` is neutral rather than green.
+ */
+export const INVESTIGATION_PRIORITY_COLORS: Readonly<Record<string, string>> = {
+  urgent: C.danger,
+  high: C.orange,
+  normal: C.info,
+  low: C.dim,
+}
+
+/**
+ * M25/M26 relationship strengths, strongest first.
+ *
+ * `direct` and `strong` are drawn in confident shades, `contextual` in a muted
+ * one, and `unknown` in the faintest — the strength has to be readable at a
+ * glance, because it is the difference between "the backend can justify this" and
+ * "this merely happened nearby".
+ */
+export const RELATIONSHIP_STRENGTH_COLORS: Readonly<Record<string, string>> = {
+  direct: C.success,
+  strong: C.accent,
+  contextual: C.warning,
+  unknown: C.dim,
+}
+
 /** The four risk bands, mapped to a colour the design uses. */
 export const RISK_BAND_COLORS: Readonly<Record<string, string>> = {
   minimal: C.success,

@@ -17,6 +17,12 @@ from app.models.baseline_observation import BaselineProfile, BaselineWindow
 from app.models.connection import NetworkConnection
 from app.models.detection_rule import DetectionRule
 from app.models.device import Device
+from app.models.investigation import (
+    Investigation,
+    InvestigationAnalysis,
+    InvestigationLink,
+    InvestigationNote,
+)
 from app.models.notification import Notification
 from app.models.packet import Packet
 from app.models.report import Report
@@ -37,6 +43,10 @@ __all__ = [
     "BehavioralBaseline",
     "DetectionRule",
     "Device",
+    "Investigation",
+    "InvestigationAnalysis",
+    "InvestigationLink",
+    "InvestigationNote",
     "NetworkConnection",
     "Notification",
     "Packet",

@@ -121,6 +121,7 @@ class SequenceAnalysisResult:
     duration_ms: float = 0.0
     done_reason: str = ""
     model: str = ""
+    generated_at: str = ""
 
 
 class SequenceAnalyst:
@@ -201,6 +202,7 @@ class SequenceAnalyst:
             duration_ms=float(generation.total_ms),
             done_reason=str(generation.done_reason),
             model=str(generation.model or self._service.model),
+            generated_at=_utc_now_iso(),
         )
 
     # -- evidence assembly -------------------------------------------------
@@ -300,6 +302,19 @@ class SequenceAnalyst:
                 else 0.0
             ),
         )
+
+
+def _utc_now_iso() -> str:
+    """Return the current UTC instant as ISO-8601 (M26).
+
+    The one place this value is produced for a sequence analysis, so the live
+    route and an investigation that saves the result read the same instant —
+    and a saved analysis records when it was *generated* rather than when it was
+    persisted.
+    """
+    from datetime import datetime, timezone
+
+    return datetime.now(timezone.utc).isoformat()
 
 
 def _check_instruction_budget(service: AiService) -> None:
