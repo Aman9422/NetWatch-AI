@@ -1,0 +1,286 @@
+# Container CI/CD for NetWatch AI.
+#
+# Four jobs, in dependency order:
+#
+#   backend-tests ─┐
+#                  ├─→ docker-build   (pull_request + push, contents: read only)
+#   frontend-validation ─┘   └─→ docker-publish (push to main / v* tags only)
+#
+# `docker-build` proves both images compile from any branch or pull request and
+# holds no registry permission at all. `docker-publish` is the only job that can
+# write to GitHub Container Registry, and it is gated by event *and* ref so that
+# neither a pull request nor a feature branch can ever push an image.
+name: CI/CD
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+      - devops/containerization
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+# A newer push to the same branch supersedes an in-flight PR validation run.
+# Pushes to `main` and to tags are never cancelled, so a release always finishes.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+# Least privilege at the workflow level: every job can read the repository and
+# nothing more. Only `docker-publish` opts into `packages: write`, so the three
+# validating/building jobs cannot push an image even if a step were compromised.
+permissions:
+  contents: read
+
+env:
+  PYTHON_VERSION: "3.13"
+  NODE_VERSION: "22"
+
+jobs:
+  backend-tests:
+    name: Backend tests (pytest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ env.PYTHON_VERSION }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: backend/requirements.txt
+
+      # requirements.txt carries the test dependencies too, so one install
+      # covers both the application and the suite.
+      - name: Install backend dependencies
+        run: pip install -r requirements.txt
+
+      # pytest.ini sets `pythonpath = .`, which resolves to backend/ because
+      # the run happens with backend/ as the working directory. This suite
+      # asserts *default* settings, so it must run outside the production
+      # image, which bakes APP_ENV/DATABASE_URL into its environment.
+      - name: Run backend test suite
+        run: python -m pytest -c pytest.ini --rootdir . tests -q
+
+  frontend-validation:
+    name: Frontend validation (test, typecheck, build)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js ${{ env.NODE_VERSION }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      # `npm ci` installs exactly the lockfile contents and fails if
+      # package.json and package-lock.json disagree - the guarantee a
+      # container build needs.
+      - name: Install frontend dependencies
+        run: npm ci --no-audit --no-fund
+
+      - name: Run frontend unit tests
+        run: npm test
+
+      - name: Type-check
+        run: npm run typecheck
+
+      - name: Build production bundle
+        run: npm run build
+
+  # Validation only. Runs for every pull request and every push to a watched
+  # branch or tag. Deliberately has no `packages` permission and hardcodes
+  # `push: false`, so this job has no path to the registry whatsoever.
+  docker-build:
+    name: Build container images (validation)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    needs:
+      - backend-tests
+      - frontend-validation
+    permissions:
+      contents: read
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      # GitHub usernames are case-insensitive and may contain capitals, but
+      # container registry paths must be lowercase. `,,` lowercases in bash.
+      - name: Resolve lowercase image names
+        id: images
+        run: |
+          owner="${GITHUB_REPOSITORY_OWNER,,}"
+          echo "backend=ghcr.io/${owner}/netwatch-backend" >> "$GITHUB_OUTPUT"
+          echo "frontend=ghcr.io/${owner}/netwatch-frontend" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Extract backend image metadata
+        id: meta-backend
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ steps.images.outputs.backend }}
+          tags: |
+            type=sha,format=long
+            type=ref,event=branch,enable={{is_default_branch}}
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=raw,value=latest,enable={{is_default_branch}}
+
+      - name: Extract frontend image metadata
+        id: meta-frontend
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ steps.images.outputs.frontend }}
+          tags: |
+            type=sha,format=long
+            type=ref,event=branch,enable={{is_default_branch}}
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=raw,value=latest,enable={{is_default_branch}}
+
+      - name: Build backend image
+        uses: docker/build-push-action@v6
+        with:
+          context: ./backend
+          file: ./backend/Dockerfile
+          push: false
+          tags: ${{ steps.meta-backend.outputs.tags }}
+          labels: ${{ steps.meta-backend.outputs.labels }}
+          cache-from: type=gha,scope=backend
+          cache-to: type=gha,mode=max,scope=backend
+
+      - name: Build frontend image
+        uses: docker/build-push-action@v6
+        with:
+          context: ./frontend
+          file: ./frontend/Dockerfile
+          push: false
+          tags: ${{ steps.meta-frontend.outputs.tags }}
+          labels: ${{ steps.meta-frontend.outputs.labels }}
+          cache-from: type=gha,scope=frontend
+          cache-to: type=gha,mode=max,scope=frontend
+
+      - name: Record validated image references
+        run: |
+          {
+            echo "### Container images"
+            echo ""
+            echo "Built for validation only (not published):"
+            echo ""
+            echo '```'
+            echo "${{ steps.meta-backend.outputs.tags }}"
+            echo "${{ steps.meta-frontend.outputs.tags }}"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # The only job with registry write access. The `if:` gate is evaluated before
+  # the job starts, so it never runs - and never requests a write token - for a
+  # pull request or for any branch other than `main`. A `v*` version tag
+  # publishes. `needs` keeps it behind both validation jobs as well.
+  docker-publish:
+    name: Publish container images to GHCR
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    needs:
+      - backend-tests
+      - frontend-validation
+    if: >-
+      github.event_name == 'push' &&
+      (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+    permissions:
+      contents: read
+      # Required to push to ghcr.io with the automatic GITHUB_TOKEN.
+      packages: write
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Resolve lowercase image names
+        id: images
+        run: |
+          owner="${GITHUB_REPOSITORY_OWNER,,}"
+          echo "backend=ghcr.io/${owner}/netwatch-backend" >> "$GITHUB_OUTPUT"
+          echo "frontend=ghcr.io/${owner}/netwatch-frontend" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract backend image metadata
+        id: meta-backend
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ steps.images.outputs.backend }}
+          tags: |
+            type=sha,format=long
+            type=ref,event=branch,enable={{is_default_branch}}
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=raw,value=latest,enable={{is_default_branch}}
+
+      - name: Extract frontend image metadata
+        id: meta-frontend
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ steps.images.outputs.frontend }}
+          tags: |
+            type=sha,format=long
+            type=ref,event=branch,enable={{is_default_branch}}
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=raw,value=latest,enable={{is_default_branch}}
+
+      - name: Build and publish backend image
+        uses: docker/build-push-action@v6
+        with:
+          context: ./backend
+          file: ./backend/Dockerfile
+          push: true
+          tags: ${{ steps.meta-backend.outputs.tags }}
+          labels: ${{ steps.meta-backend.outputs.labels }}
+          cache-from: type=gha,scope=backend
+          cache-to: type=gha,mode=max,scope=backend
+
+      - name: Build and publish frontend image
+        uses: docker/build-push-action@v6
+        with:
+          context: ./frontend
+          file: ./frontend/Dockerfile
+          push: true
+          tags: ${{ steps.meta-frontend.outputs.tags }}
+          labels: ${{ steps.meta-frontend.outputs.labels }}
+          cache-from: type=gha,scope=frontend
+          cache-to: type=gha,mode=max,scope=frontend
+
+      - name: Record published image references
+        run: |
+          {
+            echo "### Published to ghcr.io"
+            echo ""
+            echo '```'
+            echo "${{ steps.meta-backend.outputs.tags }}"
+            echo "${{ steps.meta-frontend.outputs.tags }}"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
