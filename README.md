@@ -11,7 +11,7 @@ external endpoint.
 > **This application is not hardened for a network.** It has no authentication, no
 > authorisation and no TLS, and it binds to loopback by default. Run it on a machine
 > you control, for traffic you are authorised to capture. See
-> [Security limitations](#security-limitations).
+> [Security limitations](#11-security-limitations).
 
 ---
 
@@ -71,8 +71,14 @@ backend\.venv\Scripts\python.exe -m pip install -r backend\requirements.txt
 ```
 
 `backend/.venv` is the environment every script and the quality-gate runner expect.
-If it is absent, the gate runner falls back to whatever interpreter runs it and
-reports a missing prerequisite rather than guessing.
+If it is absent, the gate runner reports a missing prerequisite rather than guessing.
+
+Both commands are required: the first creates the environment, the second installs
+the dependencies into it. Confirm the install:
+
+```powershell
+backend\.venv\Scripts\python.exe -c "import fastapi; print(fastapi.__version__)"
+```
 
 ### 3.2 Frontend
 
@@ -99,8 +105,8 @@ Copy-Item backend/.env.example backend/.env
 Copy-Item frontend/.env.example frontend/.env.development
 ```
 
-Every value in both templates has a working default. **You can start the
-application without editing either file.**
+Both files are optional. Every value in the templates has a working default, so the
+application starts without either one.
 
 The settings that matter for a first run:
 
@@ -139,7 +145,7 @@ Two processes, in two terminals.
 
 ```powershell
 cd backend
-.venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8000
+.\.venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8000
 ```
 
 | Surface | URL |
@@ -303,7 +309,7 @@ frontend/
   src/services/   the typed API client
   src/hooks/      data and WebSocket hooks
   tests/live/     the suite that runs against a real backend
-docs/             design documents, one per milestone (01–23)
+docs/             design documents, one per milestone (01–25)
 ```
 
 ---
@@ -314,6 +320,8 @@ docs/             design documents, one per milestone (01–23)
 | --- | --- |
 | Every page shows an error state | The backend is not running, or the frontend port is not in the CORS allowlist |
 | `capture/start` reports a permission error | The capture driver requires elevation — elevate the shell and retry. Otherwise check the interface name against `capture/interfaces` |
+| `The module '.venv' could not be loaded` | `backend/.venv` does not exist, or the shell is not in `backend/`. PowerShell read the path as a command name and found no file |
+| `No module named 'fastapi'` | Dependencies were not installed into `backend/.venv`. Run the install step in §3.1 |
 | A frontend gate reports a missing prerequisite | `frontend/node_modules` is absent: run `npm ci` in `frontend/` |
 | `npm run test:live` fails naming `127.0.0.1:8000` | No backend is listening; start one |
 | `e2e-live` cannot bind a port | A leftover server from an earlier run; it picks a free port itself |
@@ -382,6 +390,7 @@ Authentication, RBAC and TLS are future work and are not implemented.
 | `docs/12`–`22` | One design document per milestone, M8–M18 |
 | `docs/23_M19_Stabilization_Design.md` | The stabilization milestone |
 | `docs/24_M20_Base_Application_Release.md` | The base-application release record |
+| `docs/25_Learning_Guide.md` | A from-zero guide to the codebase: JavaScript and React, Python and FastAPI, and one packet's journey |
 | `docs/TODO.md` | Milestone-by-milestone status |
 
 ---
@@ -408,6 +417,193 @@ The detection engine as shipped is **deterministic and rule-based**: five explic
 rules with explicit thresholds. It detects what those rules describe, and it does
 not detect everything. The name "NetWatch AI" refers to the project's direction;
 the AI layer is the next development phase, not a description of this release.
+
+---
+
+## 14. Run with Docker
+
+The whole application — API, WebSocket channels, dashboard and the Nginx reverse
+proxy in front of both — runs as two containers from one `compose.yaml` at the
+repository root. Everything below was verified end to end on Docker Desktop
+(Windows 11); there is no step that requires a Linux host.
+
+### 14.1 What gets built
+
+| Service | Image | Runs as | Published |
+| --- | --- | --- | --- |
+| `backend` | `netwatch-backend:local` | uid `10001` (non-root) | **nothing** — internal only |
+| `frontend` | `netwatch-frontend:local` | uid `101` (non-root) | `127.0.0.1:8080` |
+
+Only one port is published, and it is bound to loopback. The API is reachable
+**through Nginx only** — it has no authentication and no TLS, so putting it on
+the LAN is not something this compose file will do by accident.
+
+```
+browser ──► 127.0.0.1:8080 ──► nginx (frontend)
+                                  ├── /              → the React bundle
+                                  ├── /api/…         → backend:8000
+                                  ├── /ws/…          → backend:8000 (upgrade)
+                                  └── /docs, /openapi.json, /redoc
+                                  backend:8000 ──► /data/netwatch.db (volume)
+```
+
+### 14.2 Prerequisites
+
+Docker Desktop with the Compose v2 plugin. Verify:
+
+```powershell
+docker --version
+docker compose version
+```
+
+### 14.3 Build and start
+
+```powershell
+# From the repository root
+docker compose up -d --build
+```
+
+The first build takes a few minutes (it installs Python and npm
+dependencies); later builds reuse those layers and take seconds.
+
+Then check that both containers became **healthy**, not merely running:
+
+```powershell
+docker compose ps
+```
+
+Both rows must read `(healthy)`. The frontend waits for the backend's health
+check before it starts, so a frontend that is up implies the API is answering.
+
+Open <http://127.0.0.1:8080>.
+
+| Surface | URL |
+| --- | --- |
+| Application | <http://127.0.0.1:8080> |
+| API health | <http://127.0.0.1:8080/api/v1/health> |
+| Swagger (via proxy) | <http://127.0.0.1:8080/docs> |
+| Nginx liveness probe | <http://127.0.0.1:8080/healthz> |
+
+### 14.4 Stop, start, and remove
+
+```powershell
+docker compose stop            # stop both, keep containers and data
+docker compose start           # start them again
+docker compose restart backend # restart one service
+docker compose down            # remove containers and the network — VOLUME SURVIVES
+docker compose down -v         # remove containers AND delete the data volume
+```
+
+`docker compose down` deliberately keeps the `netwatch-data` volume, so the
+database, the settings and the generated reports survive. `-v` deletes them and
+is the only way to get a genuinely fresh install.
+
+### 14.5 Logs
+
+```powershell
+docker compose logs -f              # both services, follow
+docker compose logs -f backend      # API only
+docker compose logs --tail 50 backend
+```
+
+The backend's startup lines report where state lives and which user it runs as:
+
+```
+[entrypoint] data directory: /data
+[entrypoint] running as uid 10001
+[entrypoint] database schema ready
+```
+
+### 14.6 Where the data lives
+
+| Path in the container | Contents |
+| --- | --- |
+| `/data/netwatch.db` | the SQLite database |
+| `/data/reports` | generated report files |
+
+Both sit on the named volume `netwatch-data`. The database and its `-journal`
+sibling share one filesystem on purpose — SQLite's locking depends on that.
+
+To confirm persistence yourself, change a setting in the UI, then:
+
+```powershell
+docker compose down
+docker compose up -d
+# the setting still reads back after the containers are recreated
+```
+
+### 14.7 Health checks and restart policy
+
+- Backend: `GET /api/v1/health` every 30 s, 25 s start period.
+- Frontend: `GET /healthz` (answered by Nginx itself) every 30 s.
+- Both: `restart: unless-stopped` — they come back after a crash or a host
+  reboot, but a container you stopped deliberately stays stopped.
+
+The frontend's `/healthz` deliberately does **not** probe the backend. A probe
+that fails because another service is down would restart the frontend and fix
+nothing; a backend outage is reported by the API calls themselves.
+
+### 14.8 Packet capture inside Docker
+
+Capture is the one feature that does not work out of the box in a container,
+and it fails in a specific way worth knowing about.
+
+A container gets Docker's default capability set, which does **not** include
+`CAP_NET_RAW`, so opening a raw socket returns `EPERM`. Because the platform
+opens the socket on the capture thread, `POST /api/v1/capture/start` answers
+`503` with code `CAPTURE_PERMISSION_DENIED`, and
+`GET /api/v1/capture/status` reports:
+
+```json
+{"status": "error", "packet_count": 0,
+ "error": "Packet capture was refused by the operating system. The process needs permission to open raw network sockets (CAP_NET_RAW on Linux)."}
+```
+
+Everything else — the dashboard, analytics, reports, the WebSocket stream,
+persistence — works normally without it.
+
+Enabling capture requires **both** host networking and the raw-socket
+capability, e.g. in an override file:
+
+```yaml
+services:
+  backend:
+    network_mode: host
+    cap_add:
+      - NET_RAW
+      - NET_ADMIN
+```
+
+Two honest caveats before you do this: host networking means the API is no
+longer contained by the app network, and `NET_RAW`/`NET_ADMIN` let the process
+see and shape all traffic on the host. `--privileged` is **not** used and is not
+required. Treat this as an explicit, deliberate deployment choice, not a
+default — it is why the base compose file omits it.
+
+### 14.9 Troubleshooting
+
+| Symptom | Cause and answer |
+| --- | --- |
+| `docker compose ps` shows `starting` forever, then `unhealthy` | Read `docker compose logs backend`. Usually the volume is not writable, or the schema step failed |
+| <http://127.0.0.1:8080> refuses the connection | The frontend is not up: `docker compose ps`, then `docker compose logs frontend` |
+| The page loads but every panel shows an error | The backend is down or still starting. `curl http://127.0.0.1:8080/api/v1/health` |
+| `502 Bad Gateway` from Nginx | Nginx is up and the backend is not. `docker compose logs backend` |
+| `capture/start` returns `503 CAPTURE_PERMISSION_DENIED` | Expected in a container — see §14.8 |
+| `port is already allocated` on 8080 | Something else holds 8080. Change the host side of the mapping in `compose.yaml` to `127.0.0.1:8081:8080` |
+| The database looks empty after a rebuild | You are on a fresh volume, or ran `docker compose down -v`. The volume is the only thing holding state |
+| `bind mount … is not writable` | A bind mount does not inherit the image's ownership. Use the named volume, or `chown` the host directory to uid `10001` |
+| Settings changed via the UI have no effect | Stored settings are applied at startup. Restart: `docker compose restart backend` |
+
+### 14.10 Rebuilding after a code change
+
+```powershell
+docker compose up -d --build backend    # API change
+docker compose up -d --build frontend   # UI change
+docker compose up -d --build            # both
+```
+
+A test suite run and a quality-gate run are host commands (§6), not container
+ones: the images deliberately exclude `tests/` and `scripts/`.
 
 ---
 

@@ -1,0 +1,77 @@
+# NetWatch AI — Backend build context exclusions
+#
+# This file controls what `docker build backend` sends to the daemon and, because
+# the Dockerfile uses `COPY app ./app`, what can ever reach the image. Every entry
+# here is something that is either generated locally, is a secret, or is test and
+# tooling material that the runtime image does not need.
+#
+# Nothing the application imports at runtime is excluded: `app/` and
+# `requirements.txt` are the only two things the Dockerfile copies, and both are
+# present. `pytest.ini`, `scripts/` and `tests/` are deliberately excluded — the
+# suite and the benchmark/verification scripts are development artifacts, and the
+# 2,615 tests must not sit in a production layer.
+
+# --- Python bytecode and caches -------------------------------------------
+__pycache__/
+*.py[codz]
+*$py.class
+*.so
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.pyre/
+.pytype/
+.hypothesis/
+.coverage
+.coverage.*
+coverage.xml
+htmlcov/
+
+# --- Virtual environments --------------------------------------------------
+.venv/
+venv/
+env/
+ENV/
+__pypackages__/
+.pixi/
+.pdm-python
+.pdm-build/
+
+# --- Secrets and local configuration --------------------------------------
+# The real environment file never enters an image. The committed template
+# (`.env.example`) is documentation, not configuration, and the application does
+# not read it, so it is excluded too: the container is configured through `ENV`
+# in the Dockerfile and through `docker run -e` / Compose.
+.env
+.env.*
+!.env.example
+
+# --- Local runtime state ---------------------------------------------------
+# SQLite files, its rollback journal and generated reports all live on the
+# mounted volume at /data inside the container. A copy in the build context would
+# bake one operator's data into the image.
+*.db
+*.db-journal
+*.sqlite
+*.sqlite3
+reports/
+*.log
+logs/
+
+# --- Development-only material --------------------------------------------
+tests/
+scripts/
+pytest.ini
+pyrightconfig.json
+requirements-dev.txt
+
+# --- Tooling / editor / VCS ------------------------------------------------
+.git/
+.gitignore
+.gitattributes
+.github/
+.vscode/
+.idea/
+*.code-workspace
+.DS_Store
+Thumbs.db

@@ -81,6 +81,11 @@ class ErrorCode:
     CAPTURE_NOT_RUNNING: Final = "CAPTURE_NOT_RUNNING"
     CAPTURE_NO_INTERFACE: Final = "CAPTURE_NO_INTERFACE"
     CAPTURE_START_FAILED: Final = "CAPTURE_START_FAILED"
+    #: A raw network socket the process is not permitted to open. Distinct from
+    #: ``CAPTURE_START_FAILED`` because the two need different handling by a
+    #: client: a start failure is a fault to investigate, this is an environment
+    #: that cannot capture at all, and it answers ``503`` rather than ``500``.
+    CAPTURE_PERMISSION_DENIED: Final = "CAPTURE_PERMISSION_DENIED"
     CAPTURE_STOP_FAILED: Final = "CAPTURE_STOP_FAILED"
     NO_INTERFACE_SELECTED: Final = "NO_INTERFACE_SELECTED"
     INTERFACE_NOT_FOUND: Final = "INTERFACE_NOT_FOUND"

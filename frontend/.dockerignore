@@ -1,0 +1,77 @@
+# NetWatch AI — frontend build context exclusions
+#
+# This file decides what `docker build frontend` sends to the daemon. The build
+# stage copies `package.json` and `package-lock.json` first, then the rest of the
+# context, so anything excluded here is excluded from the image entirely — which
+# is what keeps `node_modules` (already installed on the host), the local `dist/`
+# output and any `.env` file out of a layer.
+#
+# ONE EXCLUSION IS DELIBERATELY ABSENT: `.figma/`.
+#
+# `vite.config.ts` imports `./.figma/make/site.json` at *config load*, with the
+# `with { type: 'json' }` attribute. That import is resolved before a single
+# component is compiled, so excluding `.figma/` — which looks like obvious
+# template cleanup — makes `vite build` fail with a module-not-found error and no
+# useful message about why. `site.json` supplies the document title, the
+# description meta tag, the favicon and the `robots: { index: false }` policy.
+#
+# The heavy, genuinely irrelevant parts of `.figma/make` are excluded
+# individually instead (its deploy/dev/format/langserver shell scripts). Only
+# `site.json` has to survive.
+
+# --- Dependencies and build output -----------------------------------------
+# Installed inside the image with `npm ci`, never copied in: a host's
+# `node_modules` contains platform-specific binaries (esbuild, rollup) that are
+# the wrong architecture for a Linux container.
+node_modules/
+dist/
+build/
+.vite/
+.cache/
+*.tsbuildinfo
+vite.config.*.timestamp-*
+
+# --- Secrets and local configuration --------------------------------------
+# Every VITE_* value is public and inlined into the bundle, but a developer's
+# `.env.local` may still point at a private host or contain a note they did not
+# mean to publish. The image is configured by build arguments instead.
+.env
+.env.*
+!.env.example
+
+# --- Test material ---------------------------------------------------------
+# The suite runs on the host and in CI, never during an image build. Excluding it
+# keeps it out of the build context and, more importantly, makes it impossible
+# for the runtime stage to inherit it by accident.
+tests/
+vitest.config.ts
+vitest.live.config.ts
+src/**/*.test.ts
+src/**/*.test.tsx
+
+# --- Figma Make tooling (site.json must stay) ------------------------------
+.figma/make/deploy
+.figma/make/deploy-preview
+.figma/make/dev
+.figma/make/dev.json
+.figma/make/format
+.figma/make/install
+.figma/make/langserver
+.figma/make/analyze-routes
+
+# --- Documentation and tooling --------------------------------------------
+AGENTS.md
+README.md
+*.md
+pnpm-lock.yaml
+.git/
+.gitignore
+.gitattributes
+.mise.toml
+.github/
+.vscode/
+.idea/
+*.code-workspace
+.DS_Store
+Thumbs.db
+*.log

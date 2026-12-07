@@ -1,0 +1,31 @@
+# Keep shell scripts at LF, and keep binary payloads byte-identical.
+#
+# Two `docker-entrypoint.sh`-class failures come from line endings, and both are
+# silent until the container starts:
+#
+#   * a CRLF shebang makes the kernel look for `/bin/sh\r`, so the container dies
+#     with "no such file or directory" naming a file that plainly exists;
+#   * a CRLF `set -e` line is parsed as `set -e\r`, which is a different word.
+#
+# This repository is authored on Windows with `core.autocrlf` commonly enabled,
+# so the guarantee has to be stated rather than assumed. `text eol=lf` makes Git
+# store and check out LF regardless of the local setting. The Dockerfile also
+# strips CR characters at build time, because a file can reach the build context
+# with CRLF from a working tree Git was never asked about.
+
+* text=auto
+
+*.sh          text eol=lf
+Dockerfile    text eol=lf
+.dockerignore text eol=lf
+.gitattributes text eol=lf
+
+# Byte-identical payloads: never convert these.
+*.db      binary
+*.sqlite  binary
+*.sqlite3 binary
+*.pdf     binary
+*.png     binary
+*.ico     binary
+*.woff    binary
+*.woff2   binary

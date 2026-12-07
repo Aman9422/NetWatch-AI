@@ -66,6 +66,12 @@ class FakeCaptureSniffer:
         packet_sink: Optional processor-like sink for captured packets (M5).
         fail_on_start: If True, ``start()`` raises a RuntimeError.
         fail_on_stop: If True, ``stop()`` raises a RuntimeError.
+        start_exception: When set, ``start()`` raises exactly this exception
+            instead of the default ``RuntimeError``. It exists so a test can
+            drive a *specific* failure -- a raw-socket ``PermissionError``, for
+            one -- through the manager and out to the API. When both this and
+            ``fail_on_start`` are given, this one wins, because a caller that
+            named an exception meant that exception.
     """
 
     def __init__(
@@ -74,11 +80,13 @@ class FakeCaptureSniffer:
         packet_sink: PacketSink | None = None,
         fail_on_start: bool = False,
         fail_on_stop: bool = False,
+        start_exception: BaseException | None = None,
     ) -> None:
         self.interface = interface
         self.packet_sink = packet_sink
         self.fail_on_start = fail_on_start
         self.fail_on_stop = fail_on_stop
+        self.start_exception = start_exception
         self.running = False
         self.stopped = False
         self.packet_count = 0
@@ -110,6 +118,8 @@ class FakeCaptureSniffer:
     # -- CaptureSniffer protocol -----------------------------------------
 
     def start(self) -> None:
+        if self.start_exception is not None:
+            raise self.start_exception
         if self.fail_on_start:
             raise RuntimeError("simulated start failure")
         self.running = True
@@ -137,6 +147,7 @@ def make_sniffer_factory(
     fail_on_start: bool = False,
     fail_on_stop: bool = False,
     registry: list[FakeCaptureSniffer] | None = None,
+    start_exception: BaseException | None = None,
 ) -> Callable[[str, PacketSink], FakeCaptureSniffer]:
     """Return a sniffer factory producing (and optionally recording) fakes."""
 
@@ -146,6 +157,7 @@ def make_sniffer_factory(
             packet_sink=packet_sink,
             fail_on_start=fail_on_start,
             fail_on_stop=fail_on_stop,
+            start_exception=start_exception,
         )
         if registry is not None:
             registry.append(sniffer)

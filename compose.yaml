@@ -1,0 +1,192 @@
+# =============================================================================
+# NetWatch AI — Docker Compose
+# =============================================================================
+#
+# Two services, one network, one volume:
+#
+#   Browser
+#      │  127.0.0.1:8080   (the only published port)
+#      ▼
+#   frontend   nginx-unprivileged, uid 101
+#      │  app-network  (Docker DNS: "backend")
+#      ▼
+#   backend    FastAPI, uid 10001
+#      │
+#      ▼
+#   netwatch-data (named volume) → /data/netwatch.db + /data/reports
+#
+# Run with `docker compose up -d --build`. There is no Compose `version:` key:
+# it has been obsolete since the Compose specification, and including it makes
+# modern Docker CLI print a warning.
+
+# Project name. Without this, Compose derives one from the directory
+# (`cloud-native-fastapi-service`), which is long and would appear in every
+# container name. Naming it means the containers are `netwatch-backend-1` and
+# `netwatch-frontend-1`, and — more importantly — that the *default* volume and
+# network names are predictable.
+name: netwatch
+
+services:
+
+  # ---------------------------------------------------------------------------
+  # backend — FastAPI
+  # ---------------------------------------------------------------------------
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+
+    # Use the same tag the earlier phases built by hand. This keeps the name
+    # used by `docker run` and by Compose identical, so an image built in either
+    # way is the image that runs.
+    image: netwatch-backend:local
+
+    # NO `ports:` mapping. This is deliberate, not an omission.
+    #
+    # Port 8000 is reachable from the frontend container over `app-network`, and
+    # from nowhere else. Publishing it would expose an API that has no
+    # authentication and no TLS to every interface on the Windows host, and
+    # would also let traffic bypass the Nginx reverse proxy — which is the single
+    # entry point this architecture is built around.
+    #
+    # `expose` is documentation only (it publishes nothing); it states the port
+    # the process listens on so the next reader does not have to open the
+    # Dockerfile.
+    expose:
+      - "8000"
+
+    # The one place persistent state lives. Both paths the application writes to
+    # are under `/data`:
+    #
+    #   * `DATABASE_URL=sqlite:////data/netwatch.db`  (set in the Dockerfile)
+    #   * `REPORT_STORAGE_DIR=/data/reports`          (set in the Dockerfile)
+    #
+    # Mounting the whole directory rather than two separate mounts is what keeps
+    # the SQLite file and its `-journal` sibling on the same filesystem, which
+    # SQLite requires for its locking to be sound.
+    volumes:
+      - netwatch-data:/data
+
+    # `unless-stopped` rather than `always`: a container the operator explicitly
+    # stopped stays stopped across a Docker restart, which is what "stop" should
+    # mean. It still restarts after a crash or a host reboot.
+    restart: unless-stopped
+
+    # Give the lifespan teardown time to finish. `docker stop` sends SIGTERM to
+    # Uvicorn (PID 1, thanks to `exec "$@"` in the entrypoint); on the way out the
+    # application stops capture, flushes buffered packets, writes connection
+    # aggregates and closes WebSocket clients with code 1001. The default 10 s is
+    # enough in the common case but not when a SQLite write is in flight, and
+    # being killed mid-flush loses buffered rows and leaves a `-journal` behind.
+    stop_grace_period: 30s
+
+    networks:
+      - app-network
+
+    # No `environment:` block on purpose. Every value the container needs
+    # (`APP_ENV=production`, `DATABASE_URL`, `REPORT_STORAGE_DIR`, `HOST`, `PORT`)
+    # is already `ENV` in the Dockerfile. Restating them here would create a
+    # second source of truth that can silently disagree with the image — the
+    # exact failure mode that makes a container write its database into the image
+    # layer instead of the volume.
+    #
+    # Overrides, when genuinely needed, belong in an untracked `.env` file at this
+    # level or in a `docker-compose.override.yaml`. Nothing here is a secret: this
+    # application has no credentials of any kind.
+
+    # No `healthcheck:` block either — the Dockerfile already declares one
+    # against `/api/v1/health`. `depends_on: condition: service_healthy` below
+    # reads that inherited check, so there is exactly one definition of "healthy"
+    # and it lives next to the image it describes.
+
+  # ---------------------------------------------------------------------------
+  # frontend — Nginx serving the SPA and reverse-proxying the API
+  # ---------------------------------------------------------------------------
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+
+    image: netwatch-frontend:local
+
+    # The only published port in this file, bound to loopback.
+    #
+    # `127.0.0.1:8080:8080` and not `8080:8080`: the latter binds `0.0.0.0`, which
+    # publishes the application to every network interface the host has. This
+    # application has no authentication and no TLS, so "reachable from the LAN" is
+    # not a property it should acquire by accident.
+    ports:
+      - "127.0.0.1:8080:8080"
+
+    # Start only once the backend is *ready*, not merely created.
+    #
+    # This is the distinction the `depends_on` short form gets wrong: plain
+    # `depends_on: [backend]` waits for the backend's container to start, which
+    # happens seconds before Uvicorn is listening — so the frontend would come up
+    # while the API still returns 502, look broken, and only work after a refresh.
+    # `condition: service_healthy` waits for the Dockerfile's health check to pass
+    # against `/api/v1/health`, which means the process is genuinely answering.
+    #
+    # Note what this is not: it does not make the frontend *depend* on the backend
+    # being up forever. The `/healthz` probe is answered by Nginx itself, so a
+    # later backend outage leaves the frontend running and serving pages — the
+    # behaviour verified in Phase 4.
+    depends_on:
+      backend:
+        condition: service_healthy
+
+    restart: unless-stopped
+
+    # Nginx's own shutdown is quick (a `SIGQUIT` triggers a graceful stop that
+    # finishes in-flight requests). The Docker default of 10 s is ample; it is
+    # stated only because the backend sets one and an unexplained asymmetry
+    # invites the question.
+    stop_grace_period: 10s
+
+    networks:
+      - app-network
+
+    # No `healthcheck:` block — `/healthz` is declared in the frontend
+    # Dockerfile. `docker compose ps` therefore reports real health for this
+    # service rather than "running".
+
+# -----------------------------------------------------------------------------
+# Networks
+# -----------------------------------------------------------------------------
+networks:
+  app-network:
+    driver: bridge
+    # A user-defined bridge, not the default `bridge` network. The difference is
+    # not cosmetic: only user-defined networks provide **automatic DNS
+    # resolution by service name**, which is what lets `frontend/nginx.conf` say
+    # `proxy_pass http://backend:8000` and keep working when the backend
+    # container is recreated with a new address. The default bridge network has
+    # no DNS, so that name would not resolve at all.
+    #
+    # No `ipam` block: Docker's address management is left alone, because a
+    # hardcoded subnet is the kind of thing that collides with a VPN on someone
+    # else's machine.
+
+# -----------------------------------------------------------------------------
+# Volumes
+# -----------------------------------------------------------------------------
+volumes:
+  netwatch-data:
+    # THE IMPORTANT LINE.
+    #
+    # Without `name:`, Compose prefixes a volume with the project name and this
+    # declaration would create `netwatch_netwatch-data` — a brand-new, empty
+    # volume. The database verified in the earlier phases lives in
+    # `netwatch-data`, so the application would start against an empty store and
+    # every earlier setting would appear to have vanished (it would still be on
+    # disk, attached to nothing).
+    #
+    # `name:` pins the real volume name, so this definition *attaches to the
+    # existing volume* and also lets Compose create it on a machine that has
+    # never run these containers.
+    #
+    # `external: true` would also preserve the name, but it refuses to start when
+    # the volume does not exist — which makes a fresh clone fail until someone
+    # runs `docker volume create` by hand. `name:` gets the same preservation
+    # without that first-run step.
+    name: netwatch-data

@@ -30,6 +30,7 @@ from app.api.common import (
     BadRequestError,
     ConflictError,
     ErrorCode,
+    ServiceUnavailableError,
     success_payload,
 )
 from app.schemas.interface import InterfaceSelectionRequest
@@ -39,6 +40,7 @@ from app.services.capture_state import (
     CaptureError,
     CaptureInterfaceError,
     CaptureNotRunningError,
+    CapturePermissionDeniedError,
 )
 from app.services.interface_manager import (
     InterfaceManager,
@@ -61,6 +63,12 @@ _CAPTURE_ERROR_CLASS: dict[type[CaptureError], type[ApiError]] = {
     CaptureAlreadyRunningError: ConflictError,
     CaptureNotRunningError: ConflictError,
     CaptureInterfaceError: BadRequestError,
+    # A refused raw socket is an environment problem: every endpoint is healthy
+    # and the request was well-formed, so neither 4xx (the client's fault) nor
+    # 500 (this application's fault) describes it. 503 is the status for a
+    # capability the current environment does not provide, and it is what lets a
+    # client distinguish "capture is misconfigured here" from "capture broke".
+    CapturePermissionDeniedError: ServiceUnavailableError,
 }
 
 
@@ -75,6 +83,11 @@ def _raise_capture_error(exc: CaptureError) -> NoReturn:
     An unrecognised capture failure falls back to the base :class:`ApiError`, which
     answers ``500`` — the same status the old mapping's default produced, and the
     right one for a failure the capture engine did not classify.
+
+    ``CapturePermissionDeniedError`` is looked up **before** falling back, and it
+    is a subclass of ``CaptureStartError``: the exact-type lookup therefore has to
+    name it explicitly (it does), because a generic start failure must keep its
+    ``500`` while a permission refusal becomes a ``503``.
     """
     error_class = _CAPTURE_ERROR_CLASS.get(type(exc), ApiError)
     raise error_class(exc.message, code=exc.code, field="capture") from exc

@@ -15,6 +15,7 @@ alerting or packet storage itself: each of those is a pipeline consumer wired in
 by :func:`get_capture_manager`, so this class owns only the capture lifecycle.
 """
 
+import errno
 import logging
 import threading
 from collections.abc import Callable
@@ -25,6 +26,7 @@ from app.services.capture_state import (
     CaptureAlreadyRunningError,
     CaptureInterfaceError,
     CaptureNotRunningError,
+    CapturePermissionDeniedError,
     CaptureStartError,
     CaptureStatus,
     CaptureStopError,
@@ -44,6 +46,15 @@ START_FAILED_REASON = "Capture could not start"
 STOP_FAILED_REASON = "Capture could not stop"
 WORKER_DIED_REASON = "Capture worker stopped unexpectedly"
 
+#: Fixed, client-safe explanations written into ``CaptureStatusData.error``.
+#: Both name the *situation* and never the operating system's own text, which can
+#: carry a device name, a syscall or a filesystem path.
+PERMISSION_DENIED_HINT = (
+    "Packet capture was refused by the operating system. The process needs "
+    "permission to open raw network sockets (CAP_NET_RAW on Linux)."
+)
+WORKER_FAILED_HINT = "Packet capture stopped unexpectedly. See the server log."
+
 # Statuses during which a capture session is considered active.
 _ACTIVE_STATUSES = (CaptureStatus.STARTING, CaptureStatus.RUNNING, CaptureStatus.STOPPING)
 
@@ -51,6 +62,52 @@ _ACTIVE_STATUSES = (CaptureStatus.STARTING, CaptureStatus.RUNNING, CaptureStatus
 # factory returns the CaptureSniffer protocol so both the real Scapy sniffer and
 # test doubles satisfy it structurally.
 SnifferFactory = Callable[[str, PacketSink], CaptureSniffer]
+
+#: ``errno`` values that mean "this process is not allowed to do that".
+#: ``EACCES`` is what Linux reports for an unprivileged raw socket and what macOS
+#: reports too; ``EPERM`` is what a capability-restricted Linux reports.
+_PERMISSION_ERRNOS = frozenset({errno.EACCES, errno.EPERM})
+
+#: How deep a wrapper chain is walked. A driver or third-party library can wrap
+#: the original error more than once; the bound stops a pathological chain from
+#: being walked forever.
+_MAX_CAUSE_DEPTH = 10
+
+
+def _is_permission_failure(exc: BaseException | None) -> bool:
+    """Return True when ``exc``, or anything it wraps, is a permission denial.
+
+    Three shapes must be recognised, because a raw-socket refusal does not arrive
+    the same way on every platform or through every library:
+
+    * a :class:`PermissionError` -- what CPython raises when the kernel answers
+      ``EACCES``/``EPERM``;
+    * a plain :class:`OSError` carrying one of those ``errno`` values, which is
+      how some libraries re-raise a failed syscall;
+    * either of the above wrapped inside another exception, reachable through
+      ``__cause__`` (``raise ... from``) or ``__context__`` (an implicit re-raise
+      while handling).
+
+    The chain is walked rather than only ``exc`` itself because the capture
+    adapter and Scapy both re-raise: the object that reaches this module is
+    frequently a ``RuntimeError`` whose cause is the real ``PermissionError``.
+    Anything else -- a missing interface, a bad driver, a dead thread -- is not a
+    permission failure and must keep its existing treatment.
+    """
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    depth = 0
+    while current is not None and depth < _MAX_CAUSE_DEPTH:
+        if id(current) in seen:
+            break
+        seen.add(id(current))
+        if isinstance(current, PermissionError):
+            return True
+        if isinstance(current, OSError) and current.errno in _PERMISSION_ERRNOS:
+            return True
+        current = current.__cause__ or current.__context__
+        depth += 1
+    return False
 
 
 class CaptureManager:
@@ -76,6 +133,9 @@ class CaptureManager:
         self._interface_name: str | None = None
         self._packet_count = 0
         self._sniffer: CaptureSniffer | None = None
+        #: Fixed, client-safe explanation of the ERROR state, cleared on every
+        #: transition into a healthy state so it can never outlive its cause.
+        self._error_message: str | None = None
 
     # -- public API -------------------------------------------------------
 
@@ -88,12 +148,26 @@ class CaptureManager:
             sniffer.start()
         except Exception as exc:  # noqa: BLE001 - translated to controlled error
             self._fail_start(exc)
+            # A raw-socket refusal is an environment problem, not a broken
+            # request and not an internal fault, so it is classified separately
+            # and answers 503. Every other start failure keeps the generic
+            # CaptureStartError it has always raised.
+            if _is_permission_failure(exc):
+                # The log line names the interface and the underlying error; the
+                # client-facing message is fixed and carries neither.
+                logger.error(
+                    "Packet capture on '%s' denied by the operating system: %s",
+                    interface,
+                    exc,
+                )
+                raise CapturePermissionDeniedError() from exc
             raise CaptureStartError() from exc
 
         with self._lock:
             self._sniffer = sniffer
             self._packet_count = sniffer.get_packet_count()
             self._status = CaptureStatus.RUNNING
+            self._error_message = None
 
         logger.info("Packet capture started successfully")
         # Announced after the session is genuinely running, carrying the state the
@@ -142,6 +216,7 @@ class CaptureManager:
         with self._lock:
             self._sniffer = None
             self._status = CaptureStatus.STOPPED
+            self._error_message = None
 
         logger.info("Packet capture stopped (packets captured: %d)", self._packet_count)
         # Announced after the flush above, so the packet count on
@@ -243,6 +318,7 @@ class CaptureManager:
             self._status = CaptureStatus.STARTING
             self._interface_name = interface.name
             self._packet_count = 0
+            self._error_message = None
             logger.info("Packet capture starting on interface: %s", interface.name)
             return interface.name
 
@@ -251,6 +327,11 @@ class CaptureManager:
         with self._lock:
             self._sniffer = None
             self._status = CaptureStatus.ERROR
+            self._error_message = (
+                PERMISSION_DENIED_HINT
+                if _is_permission_failure(exc)
+                else WORKER_FAILED_HINT
+            )
         logger.error("Packet capture failed to start: %s", exc)
         # Announced after the state is ERROR, so a subscriber reading the event
         # and the manager agrees about what happened (M14.11).
@@ -302,17 +383,33 @@ class CaptureManager:
                 return
             self._packet_count = sniffer.get_packet_count()
 
-            failed = False
+            failure: BaseException | None = None
             check_health = getattr(sniffer, "check_health", None)
             if callable(check_health):
                 try:
                     check_health()
-                except Exception:  # noqa: BLE001 - any failure means "not healthy"
-                    failed = True
-            if failed or not sniffer.is_running():
+                except Exception as exc:  # noqa: BLE001 - any failure means "not healthy"
+                    failure = exc
+            if failure is not None or not sniffer.is_running():
                 self._sniffer = None
                 self._status = CaptureStatus.ERROR
-                logger.error("Packet capture worker terminated unexpectedly")
+                # The exception itself is logged, not merely summarised. Scapy
+                # opens the socket on its worker thread, so a refused raw socket
+                # reaches this method rather than being raised by ``start()`` --
+                # and without printing it here the only trace left was the word
+                # "unexpectedly", which says nothing about what actually failed.
+                if failure is not None:
+                    logger.error("Packet capture worker stopped: %s", failure)
+                    # The client-facing sentence is fixed and carries none of the
+                    # exception's text; the detail above is for the server log.
+                    self._error_message = (
+                        PERMISSION_DENIED_HINT
+                        if _is_permission_failure(failure)
+                        else WORKER_FAILED_HINT
+                    )
+                else:
+                    self._error_message = WORKER_FAILED_HINT
+                    logger.error("Packet capture worker terminated unexpectedly")
                 # A worker that died on its own is the one capture change nobody
                 # asked for, so it is exactly the change worth streaming (M14.11).
                 publish_capture(
@@ -329,6 +426,7 @@ class CaptureManager:
                 status=self._status.value,
                 interface=self._interface_name,
                 packet_count=self._packet_count,
+                error=self._error_message,
             )
 
 

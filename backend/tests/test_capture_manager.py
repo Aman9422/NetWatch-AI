@@ -1,12 +1,20 @@
 """Unit tests for the CaptureManager (M4 capture engine)."""
 
+import errno
+
 import pytest
 
-from app.services.capture_manager import CaptureManager
+from app.services.capture_manager import (
+    PERMISSION_DENIED_HINT,
+    WORKER_FAILED_HINT,
+    CaptureManager,
+    _is_permission_failure,
+)
 from app.services.capture_state import (
     CaptureAlreadyRunningError,
     CaptureInterfaceError,
     CaptureNotRunningError,
+    CapturePermissionDeniedError,
     CaptureStartError,
     CaptureStatus,
     CaptureStopError,
@@ -255,3 +263,212 @@ def test_worker_death_is_detected() -> None:
 
     assert manager.is_running() is False
     assert manager.get_status().status == CaptureStatus.ERROR.value
+
+
+# ---------------------------------------------------------------------------
+# Permission-denied classification
+# ---------------------------------------------------------------------------
+
+
+def _make_manager_failing_with(exc: BaseException) -> CaptureManager:
+    """Return a manager whose sniffer raises ``exc`` on start."""
+    interface_manager = make_interface_manager()
+    interface_manager.select_interface("Wi-Fi")
+    return CaptureManager(
+        interface_manager=interface_manager,
+        sniffer_factory=make_sniffer_factory(start_exception=exc),
+    )
+
+
+def test_a_raw_socket_permission_error_is_classified_as_permission_denied() -> None:
+    """A ``PermissionError`` from the sniffer becomes the dedicated error.
+
+    This is the exact failure an unprivileged process gets from
+    ``socket(AF_PACKET, SOCK_RAW)``, and it must not be reported as a generic
+    start failure: the two need different HTTP statuses and different advice.
+    """
+    manager = _make_manager_failing_with(
+        PermissionError(errno.EPERM, "Operation not permitted")
+    )
+
+    with pytest.raises(CapturePermissionDeniedError) as exc_info:
+        manager.start()
+
+    assert exc_info.value.code == "CAPTURE_PERMISSION_DENIED"
+    assert manager.get_status().status == CaptureStatus.ERROR.value
+
+
+def test_the_permission_error_keeps_the_original_as_its_cause() -> None:
+    """The operating-system error stays attached for server-side logging.
+
+    The client-facing message is deliberately free of it, so the original must
+    remain reachable on ``__cause__`` or the failure can no longer be diagnosed.
+    """
+    original = PermissionError(errno.EPERM, "Operation not permitted")
+    manager = _make_manager_failing_with(original)
+
+    with pytest.raises(CapturePermissionDeniedError) as exc_info:
+        manager.start()
+
+    assert exc_info.value.__cause__ is original
+
+
+def test_a_permission_error_wrapped_in_another_exception_is_still_detected() -> None:
+    """Scapy and the adapter re-raise, so the cause chain is walked.
+
+    Without walking it, the common real-world shape -- a ``RuntimeError`` whose
+    cause is the ``PermissionError`` -- would be misreported as a generic start
+    failure and answer 500 again.
+    """
+    original = PermissionError(errno.EACCES, "Permission denied")
+    wrapped = RuntimeError("capture adapter could not open the interface")
+    wrapped.__cause__ = original
+
+    manager = _make_manager_failing_with(wrapped)
+
+    with pytest.raises(CapturePermissionDeniedError):
+        manager.start()
+
+
+def test_a_permission_denial_reached_through_implicit_context_is_detected() -> None:
+    """An implicit re-raise (``__context__``) is followed as well as ``__cause__``."""
+    original = PermissionError(errno.EPERM, "Operation not permitted")
+    wrapper = RuntimeError("could not start capture")
+    wrapper.__context__ = original
+
+    manager = _make_manager_failing_with(wrapper)
+
+    with pytest.raises(CapturePermissionDeniedError):
+        manager.start()
+
+
+def test_an_unrelated_start_failure_is_not_classified_as_permission_denied() -> None:
+    """A missing device or a broken driver keeps its existing treatment.
+
+    This is the guard against over-classification: only a genuine permission
+    denial may become the 503 path.
+    """
+    manager = _make_manager_failing_with(
+        OSError(errno.ENODEV, "No such device")
+    )
+
+    with pytest.raises(CaptureStartError) as exc_info:
+        manager.start()
+
+    assert not isinstance(exc_info.value, CapturePermissionDeniedError)
+    assert exc_info.value.code == "CAPTURE_START_FAILED"
+
+
+def test_a_plain_runtime_start_failure_is_not_classified_as_permission_denied() -> None:
+    """The pre-existing simulated failure still reports ``CAPTURE_START_FAILED``."""
+    manager = _make_manager(fail_on_start=True)
+
+    with pytest.raises(CaptureStartError) as exc_info:
+        manager.start()
+
+    assert not isinstance(exc_info.value, CapturePermissionDeniedError)
+    assert exc_info.value.code == "CAPTURE_START_FAILED"
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [
+        PermissionError(errno.EPERM, "Operation not permitted"),
+        PermissionError(errno.EACCES, "Permission denied"),
+        OSError(errno.EACCES, "Permission denied"),
+        OSError(errno.EPERM, "Operation not permitted"),
+    ],
+)
+def test_is_permission_failure_recognises_both_errnos(exc: OSError) -> None:
+    """``EACCES`` and ``EPERM`` are both a denial, whether raised as ``OSError`` or not."""
+    assert _is_permission_failure(exc) is True
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [
+        None,
+        RuntimeError("interface is down"),
+        OSError(errno.ENODEV, "No such device"),
+        OSError(errno.EBUSY, "Device or resource busy"),
+        ValueError("not an error"),
+    ],
+)
+def test_is_permission_failure_rejects_everything_else(exc: BaseException | None) -> None:
+    """Nothing that is not a denial is treated as one."""
+    assert _is_permission_failure(exc) is False
+
+
+def test_is_permission_failure_survives_a_self_referential_chain() -> None:
+    """A cycle in the cause chain terminates instead of looping forever."""
+    looped = RuntimeError("circular")
+    looped.__cause__ = looped
+
+    assert _is_permission_failure(looped) is False
+
+
+# ---------------------------------------------------------------------------
+# The reported reason for an errored session
+# ---------------------------------------------------------------------------
+
+
+def test_a_healthy_session_reports_no_error() -> None:
+    """A stopped or running session carries ``error=None``."""
+    manager = _make_manager()
+
+    assert manager.get_status().error is None
+
+    manager.start()
+    assert manager.get_status().error is None
+
+
+def test_a_permission_denial_is_reported_in_the_status() -> None:
+    """The failed status names the permission problem, without OS detail.
+
+    A capture session can fail after ``POST /start`` answered 200, so the reason
+    has to be readable from the status payload or it is only in the container log.
+    """
+    manager = _make_manager_failing_with(
+        PermissionError(errno.EPERM, "Operation not permitted")
+    )
+
+    with pytest.raises(CapturePermissionDeniedError):
+        manager.start()
+
+    status = manager.get_status()
+    assert status.status == CaptureStatus.ERROR.value
+    assert status.error == PERMISSION_DENIED_HINT
+    assert "CAP_NET_RAW" in status.error
+    # The operating system's own words must not be echoed to a client.
+    assert "Errno" not in status.error
+    assert "Operation not permitted" not in status.error
+
+
+def test_a_non_permission_failure_reports_the_generic_hint() -> None:
+    """A driver fault says "see the server log", not "you lack permission"."""
+    manager = _make_manager(fail_on_start=True)
+
+    with pytest.raises(CaptureStartError):
+        manager.start()
+
+    assert manager.get_status().error == WORKER_FAILED_HINT
+
+
+def test_the_error_is_cleared_by_a_later_successful_session() -> None:
+    """A stale reason cannot outlive the failure that produced it."""
+    registry: list[FakeCaptureSniffer] = []
+    interface_manager = make_interface_manager()
+    interface_manager.select_interface("Wi-Fi")
+    manager = CaptureManager(
+        interface_manager=interface_manager,
+        sniffer_factory=make_sniffer_factory(registry=registry),
+    )
+
+    manager.start()
+    registry[0].die()
+    assert manager.get_status().error == WORKER_FAILED_HINT
+
+    manager.start()
+    assert manager.get_status().error is None
+    manager.stop()
+    assert manager.get_status().error is None
